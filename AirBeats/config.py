@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------
 # Serial / Arduino
 # -----------------------------------------------------------------------------
-SERIAL_PORT      = "COM4"      # <-- Change only this if the port changes
+SERIAL_PORT      = "COM7"     # <-- Change only this if the port changes
 SERIAL_BAUD      = 115200
 SERIAL_TIMEOUT_S = 0.1         # Seconds before a read() call gives up.
                                # At 50 Hz (20 ms/sample), 0.1 s = 5 sample
@@ -176,6 +176,23 @@ FINGER_SCALE_DEGREES = [0, 1, 2, 3]
 NOTE_ON_THRESHOLD  = 0.35
 NOTE_OFF_THRESHOLD = 0.15
 
+# A finger must be past a threshold for this many packets in a row
+# (2 packets = 40 ms at 50 Hz) before its note starts or stops. This stops
+# single noisy readings from starting a note or flickering one on and off.
+NOTE_DEBOUNCE_PACKETS = 2
+
+# No note can start during this many seconds after connecting, while the
+# readings and the IMU reference settle. A finger already bent then plays.
+STARTUP_NOTE_GUARD_S = 1.0
+
+# Calibration acceptance (the 'c' command). A flex sensor passes only if its
+# straight-to-bent range is at least CALIB_MIN_RANGE_ADC counts AND at least
+# CALIB_MIN_RANGE_NOISE_RATIO times the jitter (max - min) seen while it was
+# held still. A sensor that fails is DISABLED (it plays nothing); its old
+# calibration is never kept.
+CALIB_MIN_RANGE_ADC         = 20.0
+CALIB_MIN_RANGE_NOISE_RATIO = 5.0
+
 # Fixed piano note per finger (MIDI numbers), for Fur Elise:
 #   Flex1 = E5 (76), Flex2 = D#5 (75), Flex3 = B4 (71), Flex4 = A4 (69)
 # Set to None to use the scale (FINGER_SCALE_DEGREES) instead.
@@ -215,6 +232,16 @@ AUDIO_SAMPLE_RATE = 44100
 # Audio block size (samples). Smaller = lower latency but more CPU.
 # 256 samples at 44100 Hz = 5.8 ms latency.
 AUDIO_BLOCK_SIZE = 256
+
+# Use the Windows WASAPI audio path when available. It runs at the speakers'
+# own sample rate (usually 48000 Hz) and adds ~22 ms of output delay, versus
+# ~200 ms for the default MME path. Falls back to the default device if it
+# cannot be opened.
+AUDIO_PREFER_WASAPI = True
+
+# Output buffer size requested from the sound card: "low", "high" or seconds.
+# "high" (the sounddevice default) added ~200 ms between a bend and the sound.
+AUDIO_LATENCY = "low"
 
 # Master output volume (0.0 to 1.0).
 DEFAULT_VOLUME = 0.5

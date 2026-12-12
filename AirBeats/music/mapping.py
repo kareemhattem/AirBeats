@@ -123,6 +123,17 @@ class MusicalMapping:
         # the old note sounding.
         self._finger_note = [None, None, None, None]
 
+        # Debounce: how many packets in a row each finger has been past the
+        # ON threshold (while off) or below the OFF threshold (while on).
+        self._on_count  = [0, 0, 0, 0]
+        self._off_count = [0, 0, 0, 0]
+
+        # Startup guard: no note may start during the first packets after
+        # connecting, while filters and sensor readings settle.
+        self._packets_seen = 0
+        self._guard_packets = int(config.STARTUP_NOTE_GUARD_S
+                                  * config.SAMPLE_RATE_HZ)
+
         # Tilt-to-scale mode ('g'): roll picks the scale from TILT_SCALES.
         self._tilt_scales = False
         self._tilt_zone   = None
@@ -211,6 +222,8 @@ class MusicalMapping:
         self._finger_active   = [False, False, False, False]
         self._finger_velocity  = [0, 0, 0, 0]
         self._finger_note      = [None, None, None, None]
+        self._on_count         = [0, 0, 0, 0]
+        self._off_count        = [0, 0, 0, 0]
         self._prev_octave_shift = 0
         self._pitch_bend       = 0
         self._mode              = "PLAY"
@@ -253,12 +266,36 @@ class MusicalMapping:
         if self._tilt_scales:
             self._update_tilt_scale(roll)
 
-        # --- 2. Note triggering with hysteresis ---
+        # --- 2. Note triggering with hysteresis + debounce ---
+        # A finger must be past a threshold for NOTE_DEBOUNCE_PACKETS packets
+        # in a row before its state changes. One noisy reading of a few ADC
+        # counts therefore cannot start or stop a note.
+        self._packets_seen += 1
+        in_guard = self._packets_seen <= self._guard_packets
+        need = max(1, config.NOTE_DEBOUNCE_PACKETS)
+
         if self._mode != "MUTE":
             for i in range(4):
                 bend = flex_pct[i] if i < len(flex_pct) else 0.0
 
-                if not self._finger_active[i] and bend >= config.NOTE_ON_THRESHOLD:
+                if not self._finger_active[i]:
+                    self._off_count[i] = 0
+                    if bend >= config.NOTE_ON_THRESHOLD and not in_guard:
+                        self._on_count[i] += 1
+                    else:
+                        self._on_count[i] = 0
+                    start = self._on_count[i] >= need
+                    stop  = False
+                else:
+                    self._on_count[i] = 0
+                    if bend <= config.NOTE_OFF_THRESHOLD:
+                        self._off_count[i] += 1
+                    else:
+                        self._off_count[i] = 0
+                    start = False
+                    stop  = self._off_count[i] >= need
+
+                if start:
                     # Note ON
                     self._finger_active[i]  = True
                     velocity = self._pressure_to_velocity(pressure_pct)
@@ -271,7 +308,7 @@ class MusicalMapping:
                         "velocity": velocity,
                     })
 
-                elif self._finger_active[i] and bend <= config.NOTE_OFF_THRESHOLD:
+                elif stop:
                     # Note OFF: release the note this finger started
                     self._finger_active[i] = False
                     midi_note = self._finger_note[i]

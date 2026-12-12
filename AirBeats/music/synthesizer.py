@@ -94,11 +94,11 @@ def _fm_wave(phase: np.ndarray, carrier_freq: float, mod_index: float = 2.0,
 # Instrument presets — each defines oscillator type + ADSR + parameters
 INSTRUMENT_PRESETS = {
     "piano": {
-        "osc": "sine",
+        "osc": "piano",
         "attack": 0.005,   # 5 ms — fast strike
-        "decay": 0.3,      # 300 ms — natural decay
-        "sustain": 0.3,    # 30% of peak while held
-        "release": 0.4,    # 400 ms — tail
+        "decay": 1.2,      # strike fades over ~1.2 s, like a held piano key
+        "sustain": 0.3,    # then holds at 30% of peak while the finger is bent
+        "release": 0.25,   # 250 ms smooth fade when the finger straightens
         "vibrato_depth_cents": 0,   # no vibrato
         "label": "Piano",
     },
@@ -152,10 +152,25 @@ class Voice:
     A single playing note with its own oscillator and envelope state.
 
     Created on note_on(), destroyed after the release phase completes.
+
+    render() works on whole blocks with numpy (no per-sample Python loop),
+    so one voice costs a few hundredths of a millisecond per audio block.
+
+    Envelope shape (piano-like):
+      attack  : linear 0 -> 1 over `attack` seconds
+      decay   : exponential fall from 1 toward `sustain`; after `decay`
+                seconds it has settled at `sustain`
+      sustain : held at `sustain` for as long as the finger stays bent
+      release : exponential fall from the current level to silence over
+                `release` seconds (no jump to zero, so no click)
     """
 
     # Counter for unique voice IDs (useful for debugging)
     _next_id = 0
+
+    # Exponential segments use time constant = segment length / this value,
+    # so they reach < 1% of their distance by the end of the segment.
+    _EXP_STEPS = 5.0
 
     def __init__(self, midi_note: int, velocity: int, instrument: dict,
                  fs: float):
@@ -165,6 +180,7 @@ class Voice:
         self.velocity    = velocity
         self.instrument  = instrument
         self.fs          = fs
+        self._dt         = 1.0 / fs
 
         # Frequency from MIDI note number
         # f = 440 * 2^((note - 69) / 12)
@@ -175,8 +191,9 @@ class Voice:
 
         # Envelope state
         self._env_phase  = "attack"   # attack → decay → sustain → release → done
-        self._env_time   = 0.0
-        self._env_value  = 0.0
+        self._env_time   = 0.0        # seconds since the current phase began
+        self._env_value  = 0.0        # level at the end of the last block
+        self._rel_start  = 0.0        # level when the release began
 
         # Oscillator phase (accumulates over time)
         self._phase      = 0.0
@@ -194,11 +211,12 @@ class Voice:
         self._released     = False
 
     def note_off(self):
-        """Start the release phase."""
+        """Start the release phase from the current level."""
         # Mark released so Synthesizer.note_off() skips this voice next time
         # and releases the newer voice for the same note (fast re-bend).
         self._released = True
-        if self._env_phase != "release" and self._env_phase != "done":
+        if self._env_phase not in ("release", "done"):
+            self._rel_start = self._env_value
             self._env_phase = "release"
             self._env_time  = 0.0
 
@@ -213,96 +231,134 @@ class Voice:
         self._pitch_ratio = 2.0 ** (semitones / 12.0)
         self._mod_depth = modulation / 127.0
 
+    # -------------------------------------------------------------------------
+    # Envelope (vectorised)
+    # -------------------------------------------------------------------------
+
+    def _envelope(self, n: int) -> np.ndarray:
+        """Return the envelope for the next n samples and advance its state."""
+        inst = self.instrument
+        dt   = self._dt
+        out  = np.zeros(n, dtype=np.float64)
+        i    = 0
+
+        while i < n:
+            phase = self._env_phase
+            if phase == "done":
+                break                       # rest of out stays 0
+
+            m = n - i
+            t = self._env_time + dt * np.arange(1, m + 1)
+
+            if phase == "attack":
+                length = inst["attack"]
+                if length <= 0:
+                    self._env_value = 1.0
+                    self._env_phase, self._env_time = "decay", 0.0
+                    continue
+                seg = np.minimum(t / length, 1.0)
+                nxt = "decay"
+
+            elif phase == "decay":
+                length = inst["decay"]
+                sus    = inst["sustain"]
+                if length <= 0:
+                    self._env_value = sus
+                    self._env_phase, self._env_time = "sustain", 0.0
+                    continue
+                tau = length / self._EXP_STEPS
+                seg = sus + (1.0 - sus) * np.exp(-t / tau)
+                nxt = "sustain"
+
+            elif phase == "sustain":
+                out[i:] = inst["sustain"]
+                self._env_value = inst["sustain"]
+                self._env_time  = t[-1]
+                break
+
+            else:  # release
+                length = inst["release"]
+                if length <= 0:
+                    self._env_value = 0.0
+                    self._env_phase = "done"
+                    break
+                tau = length / self._EXP_STEPS
+                seg = self._rel_start * np.exp(-t / tau)
+                nxt = "done"
+
+            # First sample index where the phase has run its full length
+            end = int(np.searchsorted(t, length))
+            if end >= m:
+                out[i:] = seg
+                self._env_value = float(seg[-1])
+                self._env_time  = t[-1]
+                break
+
+            # The phase ends inside this block
+            out[i:i + end + 1] = seg[:end + 1]
+            if nxt == "sustain":
+                out[i + end] = inst["sustain"]
+                self._env_value = inst["sustain"]
+            elif nxt == "done":
+                out[i + end] = 0.0
+                self._env_value = 0.0
+            else:
+                self._env_value = float(out[i + end])
+            self._env_phase, self._env_time = nxt, 0.0
+            i += end + 1
+
+        return out
+
+    # -------------------------------------------------------------------------
+    # Audio
+    # -------------------------------------------------------------------------
+
     def render(self, num_samples: int) -> np.ndarray:
         """
         Generate `num_samples` audio samples for this voice.
 
         Returns a float32 array in [-1, 1] range.
         """
-        out = np.zeros(num_samples, dtype=np.float32)
+        n    = num_samples
+        dt   = self._dt
         inst = self.instrument
+        env  = self._envelope(n)
+        steps = np.arange(1, n + 1)
 
-        for i in range(num_samples):
-            dt = 1.0 / self.fs
-
-            # --- Envelope ---
-            self._env_time += dt
-            atk = inst["attack"]
-            dec = inst["decay"]
-            sus = inst["sustain"]
-            rel = inst["release"]
-
-            if self._env_phase == "attack":
-                if atk <= 0:
-                    self._env_value = 1.0
-                    self._env_phase = "decay"
-                    self._env_time = 0.0
-                else:
-                    self._env_value = self._env_time / atk
-                    if self._env_time >= atk:
-                        self._env_value = 1.0
-                        self._env_phase = "decay"
-                        self._env_time = 0.0
-
-            elif self._env_phase == "decay":
-                if dec <= 0:
-                    self._env_value = sus
-                    self._env_phase = "sustain"
-                else:
-                    self._env_value = 1.0 - (1.0 - sus) * (self._env_time / dec)
-                    if self._env_time >= dec:
-                        self._env_value = sus
-                        self._env_phase = "sustain"
-
-            elif self._env_phase == "sustain":
-                self._env_value = sus
-
-            elif self._env_phase == "release":
-                if rel <= 0:
-                    self._env_value = 0.0
-                    self._env_phase = "done"
-                else:
-                    # Start release from current value, not sustain
-                    self._env_value = max(0.0, self._env_value - (self._env_value * dt / rel))
-                    if self._env_time >= rel or self._env_value < 0.001:
-                        self._env_value = 0.0
-                        self._env_phase = "done"
-
-            # --- Vibrato (LFO) ---
-            vib_depth_cents = inst.get("vibrato_depth_cents", 0)
-            if vib_depth_cents > 0 and self._mod_depth > 0:
-                vib_hz = 5.0  # 5 Hz vibrato rate
-                self._vib_phase += 2 * np.pi * vib_hz * dt
-                vib_semitones = (vib_depth_cents / 100.0) * self._mod_depth
-                vib_ratio = 2.0 ** (vib_semitones * np.sin(self._vib_phase) / 12.0)
-            else:
-                vib_ratio = 1.0
-
-            # --- Oscillator ---
+        # --- Vibrato (LFO) ---
+        vib_depth_cents = inst.get("vibrato_depth_cents", 0)
+        if vib_depth_cents > 0 and self._mod_depth > 0:
+            vib_hz = 5.0  # 5 Hz vibrato rate
+            vib_phases = self._vib_phase + 2 * np.pi * vib_hz * dt * steps
+            self._vib_phase = float(vib_phases[-1] % (2 * np.pi))
+            vib_semitones = (vib_depth_cents / 100.0) * self._mod_depth
+            vib_ratio = 2.0 ** (vib_semitones * np.sin(vib_phases) / 12.0)
             freq = self.base_freq * self._pitch_ratio * vib_ratio
-            self._phase += 2 * np.pi * freq * dt
-            if self._phase > 2 * np.pi:
-                self._phase -= 2 * np.pi * np.floor(self._phase / (2 * np.pi))
+            phases = self._phase + np.cumsum(2 * np.pi * freq * dt)
+        else:
+            freq = self.base_freq * self._pitch_ratio
+            phases = self._phase + (2 * np.pi * freq * dt) * steps
+        self._phase = float(phases[-1] % (2 * np.pi))
 
-            osc_type = inst["osc"]
-            if osc_type == "sine":
-                sample = np.sin(self._phase)
-            elif osc_type == "saw":
-                sample = 2.0 * (self._phase / (2 * np.pi) -
-                                np.floor(0.5 + self._phase / (2 * np.pi)))
-            elif osc_type == "square":
-                sample = np.sign(np.sin(self._phase))
-            elif osc_type == "fm":
-                # Simple FM: modulate phase
-                mod_sig = 2.0 * np.sin(self._phase * 2.0)  # ratio 2:1
-                sample = np.sin(self._phase + mod_sig)
-            else:
-                sample = np.sin(self._phase)
+        # --- Oscillator ---
+        osc_type = inst["osc"]
+        if osc_type == "saw":
+            cyc = phases / (2 * np.pi)
+            wave = 2.0 * (cyc - np.floor(0.5 + cyc))
+        elif osc_type == "square":
+            wave = np.sign(np.sin(phases))
+        elif osc_type == "fm":
+            # Simple FM: modulate phase, ratio 2:1
+            wave = np.sin(phases + 2.0 * np.sin(phases * 2.0))
+        elif osc_type == "piano":
+            # Sine plus two quieter harmonics: a rounder, more piano-like tone
+            wave = (np.sin(phases) + 0.35 * np.sin(2 * phases)
+                    + 0.12 * np.sin(3 * phases)) / 1.47
+        else:
+            wave = np.sin(phases)
 
-            # Apply envelope and amplitude
-            out[i] = sample * self._env_value * self.amplitude
-
-        return out
+        # Apply envelope and amplitude
+        return (wave * env * self.amplitude).astype(np.float32)
 
 
 # =============================================================================
@@ -354,23 +410,61 @@ class Synthesizer:
     # Lifecycle
     # -------------------------------------------------------------------------
 
-    def start(self):
-        """Open the audio output stream and start playback."""
+    @staticmethod
+    def _wasapi_output():
+        """Return (device index, native sample rate) for WASAPI, or None."""
         try:
-            self._stream = sd.OutputStream(
-                samplerate=self._fs,
-                blocksize=self._blocksize,
-                channels=1,
-                dtype="float32",
-                callback=self._audio_callback,
-            )
-            self._stream.start()
-            self._running = True
-            print(f"[Synth] Audio started: {self._fs} Hz, block={self._blocksize}, "
-                  f"instrument={self._instrument_name}")
-        except Exception as e:
-            print(f"[Synth] ERROR: Could not open audio output: {e}")
-            self._running = False
+            for api in sd.query_hostapis():
+                if "WASAPI" in api["name"] and api["default_output_device"] >= 0:
+                    dev = api["default_output_device"]
+                    rate = int(sd.query_devices(dev)["default_samplerate"])
+                    return dev, rate
+        except Exception:
+            pass
+        return None
+
+    def start(self):
+        """
+        Open the audio output stream and start playback.
+
+        Tries WASAPI first (low delay, at the device's own sample rate), then
+        the default device. Voices are created after this, so they use
+        whichever sample rate the stream actually opened with.
+        """
+        attempts = []
+        if getattr(config, "AUDIO_PREFER_WASAPI", False):
+            wasapi = self._wasapi_output()
+            if wasapi is not None:
+                attempts.append(("WASAPI", wasapi[0], wasapi[1]))
+        attempts.append(("default", None, self._fs))
+
+        latency = getattr(config, "AUDIO_LATENCY", "low")
+        last_error = None
+        for label, device, rate in attempts:
+            try:
+                stream = sd.OutputStream(
+                    device=device,
+                    samplerate=rate,
+                    blocksize=self._blocksize,
+                    channels=1,
+                    dtype="float32",
+                    latency=latency,
+                    callback=self._audio_callback,
+                )
+                self._fs = rate
+                self._stream = stream
+                self._stream.start()
+                self._running = True
+                print(f"[Synth] Audio started ({label}): {self._fs} Hz, "
+                      f"block={self._blocksize}, "
+                      f"output delay={self._stream.latency*1000:.0f} ms, "
+                      f"instrument={self._instrument_name}")
+                return
+            except Exception as e:
+                last_error = e
+                self._stream = None
+        print(f"[Synth] ERROR: Could not open audio output: {last_error}")
+        self._running = False
 
     def stop(self):
         """Stop audio output and release resources."""
@@ -438,14 +532,20 @@ class Synthesizer:
 
     def set_pitch_bend(self, bend: int):
         """Set pitch bend for all voices. Range: -8192 to +8191, 0 = none."""
-        self._pitch_bend = max(-8192, min(8191, int(bend)))
+        bend = max(-8192, min(8191, int(bend)))
+        if bend == self._pitch_bend:
+            return              # unchanged: skip taking the audio lock
+        self._pitch_bend = bend
         with self._lock:
             for v in self._voices:
                 v.update_controls(self._pitch_bend, self._modulation)
 
     def set_modulation(self, mod: int):
         """Set modulation depth for all voices. Range: 0-127."""
-        self._modulation = max(0, min(127, int(mod)))
+        mod = max(0, min(127, int(mod)))
+        if mod == self._modulation:
+            return              # unchanged: skip taking the audio lock
+        self._modulation = mod
         with self._lock:
             for v in self._voices:
                 v.update_controls(self._pitch_bend, self._modulation)
@@ -524,7 +624,7 @@ class Synthesizer:
         # Apply master volume and soft limiting
         outdata[:, 0] *= self._volume
 
-        # Soft limiter: tanh saturates gracefully above ~1.0
-        # This prevents harsh clipping distortion when many notes play at once
-        if len(self._voices) > 2:
-            outdata[:, 0] = np.tanh(outdata[:, 0] * 0.7)
+        # Soft limiter: tanh saturates gracefully above ~1.0 and is almost
+        # linear for quiet signals. It is applied to every block: switching it
+        # on only above 2 voices changed the gain mid-note, which clicked.
+        np.tanh(outdata[:, 0], out=outdata[:, 0])

@@ -2,8 +2,8 @@
   "flex": [
     {
       "name": "Flex1",
-      "straight_adc": 291.3,
-      "bent_adc": 260.35,
+      "straight_adc": 271.60286225402507,
+      "bent_adc": 261.7979966611018,
       "is_calibrated": true
     },
     {
@@ -14,8 +14,8 @@
     },
     {
       "name": "Flex3",
-      "straight_adc": 305.95,
-      "bent_adc": 269.3,
+      "straight_adc": 360.8966789667897,
+      "bent_adc": 350.4978902953587,
       "is_calibrated": true
     },
     {

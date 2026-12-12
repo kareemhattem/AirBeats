@@ -17,6 +17,11 @@ from music.mapping import MusicalMapping
 from music.synthesizer import INSTRUMENT_PRESETS, Synthesizer, Voice
 from processing.calibration import Calibration, FlexCalibrationProfile
 
+# These tests check the threshold logic one packet at a time, so turn off
+# the startup guard and the 2-packet debounce (tested in test_note_guard.py).
+config.NOTE_DEBOUNCE_PACKETS = 1
+config.STARTUP_NOTE_GUARD_S  = 0.0
+
 print("=" * 60)
 print("Bend / Scale / Rail / Calibration / Synth Fix Tests")
 print("=" * 60)
@@ -216,8 +221,10 @@ print("  PASS: 5. Note-off releases exact _finger_note despite scale/octave chan
 # =============================================================================
 print()
 assert config.FLEX_RAIL_MARGIN_ADC == 5
-p_inc = FlexCalibrationProfile(name="Inc", straight_adc=300.0, bent_adc=400.0)
-p_dec = FlexCalibrationProfile(name="Dec", straight_adc=300.0, bent_adc=200.0)
+p_inc = FlexCalibrationProfile(name="Inc", straight_adc=300.0, bent_adc=400.0,
+                               is_calibrated=True)
+p_dec = FlexCalibrationProfile(name="Dec", straight_adc=300.0, bent_adc=200.0,
+                               is_calibrated=True)
 
 for prof in (p_inc, p_dec):
     for rail_val in (0, 5, 1018, 1023):
@@ -311,10 +318,8 @@ try:
     assert acq.calib_sink is None
     assert (cal.flex[0].straight_adc, cal.flex[0].bent_adc) == orig_s0
 
-    # 7d. Rail pose rejection keeps previous profile
+    # 7d. Rail pose rejection turns the sensor off (old profile is NOT kept)
     cal_rail = Calibration()
-    orig_rail_s0 = (cal_rail.flex[0].straight_adc, cal_rail.flex[0].bent_adc)
-    orig_rail_s1 = (cal_rail.flex[1].straight_adc, cal_rail.flex[1].bent_adc)
     acq_r = _FakeAcq()
     dash_r = _FakeDashboard()
     sess_r = main.CalibrationSession(cal_rail, acq_r, dash_r)
@@ -338,8 +343,10 @@ try:
     assert sess_r._measured[2] == (320.0, 350.0)
     assert sess_r._measured[3] == (305.0, 360.0)
     sess_r.handle_command("")  # save
-    assert (cal_rail.flex[0].straight_adc, cal_rail.flex[0].bent_adc) == orig_rail_s0
-    assert (cal_rail.flex[1].straight_adc, cal_rail.flex[1].bent_adc) == orig_rail_s1
+    assert not cal_rail.flex[0].is_calibrated
+    assert not cal_rail.flex[1].is_calibrated
+    assert cal_rail.flex[0].to_percent(380) == 0.0
+    assert cal_rail.flex[2].is_calibrated
     assert (cal_rail.flex[2].straight_adc, cal_rail.flex[2].bent_adc) == (320.0, 350.0)
 finally:
     config.CALIBRATION_FILE = orig_cal_file

@@ -91,6 +91,10 @@ class FlexCalibrationProfile:
           raw = bent      → (negative)/(negative) = 1.0
         Both cases map correctly without needing to invert.
         """
+        if not self.is_calibrated:
+            # Disabled: the last calibration rejected this sensor. It reads
+            # as straight so it can never start a note.
+            return 0.0
         if abs(self.range_adc) < 1.0:
             # Degenerate calibration — both endpoints are the same.
             # Return 0.0 rather than dividing by near-zero.
@@ -281,6 +285,19 @@ class Calibration:
         """
         self.flex[sensor_index].straight_adc = raw_adc
         self.flex[sensor_index].is_calibrated = False   # Half done until bent set
+
+    def disable_flex(self, sensor_index: int, straight_adc: float = None,
+                     bent_adc: float = None):
+        """
+        Turn a flex sensor off (it reads 0% and plays nothing) until it is
+        calibrated again. The rejected measurements are stored for reference.
+        """
+        f = self.flex[sensor_index]
+        if straight_adc is not None:
+            f.straight_adc = straight_adc
+        if bent_adc is not None:
+            f.bent_adc = bent_adc
+        f.is_calibrated = False
 
     def set_flex_bent(self, sensor_index: int, raw_adc: float):
         """

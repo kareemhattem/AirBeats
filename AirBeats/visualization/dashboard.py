@@ -99,7 +99,11 @@ class Dashboard:
             self._fig,
             self._update,
             interval=config.DASHBOARD_UPDATE_INTERVAL_MS,
-            blit=False,
+            # Blitting redraws only the lines and status text on top of a
+            # cached background. A full redraw of all 4 plots took ~117 ms,
+            # longer than the frame interval, which kept the GUI thread busy
+            # and starved the serial and audio threads.
+            blit=True,
             cache_frame_data=False,
         )
         plt.show(block=False)
@@ -208,6 +212,18 @@ class Dashboard:
 
         self._fig.patch.set_facecolor("#1A1A2E")
 
+        # Fixed x-axis: seconds before the newest packet. The axes never
+        # change, so only the animated artists need redrawing (blitting).
+        hist = config.DASHBOARD_HISTORY_SECONDS
+        for ax in (self._ax_pressure, self._ax_flex,
+                   self._ax_accel, self._ax_gyro):
+            ax.set_xlim(-hist, 0)
+        self._animated = ([self._line_pressure] + self._lines_flex
+                          + self._lines_accel + self._lines_gyro
+                          + [self._status_text])
+        for artist in self._animated:
+            artist.set_animated(True)
+
     def _style_axis(self, ax, title: str, ymin: float, ymax: float):
         ax.set_facecolor("#16213E")
         ax.set_title(title, color="#ECF0F1", fontsize=9, pad=4)
@@ -217,7 +233,7 @@ class Dashboard:
         for label in ax.get_xticklabels() + ax.get_yticklabels():
             label.set_color("#7F8C8D")
         ax.grid(True, color="#2C3E50", linewidth=0.5, alpha=0.7)
-        ax.set_xlabel("Time (ms)", color="#7F8C8D", fontsize=7)
+        ax.set_xlabel("Time (s, 0 = now)", color="#7F8C8D", fontsize=7)
 
     # -------------------------------------------------------------------------
     # Buffer helpers
@@ -259,30 +275,17 @@ class Dashboard:
 
         # --- Nothing to draw yet ---
         if not self._t:
-            return
+            return self._animated
 
-        t_arr = np.array(self._t)
-        x_min = t_arr[0]
-        x_max = max(t_arr[-1], t_arr[0] + 1)
+        # Time axis in seconds relative to the newest packet (axes stay fixed)
+        t_arr = (np.array(self._t) - self._t[-1]) / 1000.0
 
-        # Pressure
         self._line_pressure.set_data(t_arr, self._pressure)
-        self._ax_pressure.set_xlim(x_min, x_max)
-
-        # Flex
         for i in range(4):
             self._lines_flex[i].set_data(t_arr, self._flex[i])
-        self._ax_flex.set_xlim(x_min, x_max)
-
-        # Accelerometer
         for i in range(3):
             self._lines_accel[i].set_data(t_arr, self._accel[i])
-        self._ax_accel.set_xlim(x_min, x_max)
-
-        # Gyroscope
-        for i in range(3):
             self._lines_gyro[i].set_data(t_arr, self._gyro[i])
-        self._ax_gyro.set_xlim(x_min, x_max)
 
         # Status bar
         if self._latest_packet:
@@ -329,3 +332,5 @@ class Dashboard:
             )
             self._status_text.set_text(status)
             self._status_text.set_color("#E74C3C" if self._is_recording else "#ECF0F1")
+
+        return self._animated

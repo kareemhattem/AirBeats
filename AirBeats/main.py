@@ -74,18 +74,23 @@ _FILTER_CYCLE = [
 # After all 4 sensors:
 #   CONFIRM          → summary table shown, Enter saves, x cancels
 #
-# Safety: new values are held in a temp list. The live Calibration object is
-# only modified (via set_flex_straight / set_flex_bent) and saved AFTER the
-# user confirms. Cancelling at any point (x + Enter) leaves profiles intact.
+# Notes are muted for the whole session, so bending fingers to calibrate
+# does not play anything.
 #
-# Validation: a sensor whose |bent - straight| < MIN_RANGE_ADC is rejected
-# with an error message and keeps its previous profile.
+# New values are held in a temp list and applied when the user confirms.
+# Saving REPLACES every sensor: a sensor that passed gets its new range, and
+# a sensor that failed is DISABLED (reads 0%, plays nothing). The old
+# calibration is never kept for a sensor that was just measured.
+# Cancelling (x + Enter) aborts the session before anything is applied.
+#
+# Validation: a sensor passes only if |bent - straight| is at least
+# config.CALIB_MIN_RANGE_ADC and at least config.CALIB_MIN_RANGE_NOISE_RATIO
+# times the jitter seen while the finger was held still.
 
 class CalibrationSession:
     # Collection parameters
     COLLECT_INTERVAL_MS = 50     # 20 Hz sampling of the acquisition stream
     COLLECT_TICKS      = 40     # 40 x 50 ms = 2 seconds per pose
-    MIN_RANGE_ADC      = 8.0    # Below this the calibration is unreliable
 
     # States
     IDLE, PROMPT_STRAIGHT, COLLECT_STRAIGHT, PROMPT_BENT, \
@@ -99,9 +104,10 @@ class CalibrationSession:
         self.sensor      = 0
         # temp storage: list of (straight_avg, bent_avg) or None if rejected
         self._measured   = [None, None, None, None]
+        # (straight, bent) of sensors that failed validation → disabled on save
+        self._rejected   = [None, None, None, None]
         self._samples    = []
         self._tick_count = 0
-        self._saved_ranges = [(f.straight_adc, f.bent_adc) for f in cal.flex]
 
     # ---------------------------------------------------------------------
     # Public control
@@ -119,10 +125,13 @@ class CalibrationSession:
         self.state  = self.PROMPT_STRAIGHT
         self.sensor = 0
         self._measured = [None, None, None, None]
+        self._rejected = [None, None, None, None]
+        self._acq.notes_muted = True
         print()
         print("=" * 60)
-        print("  FLEX SENSOR CALIBRATION")
-        print("  Type x + Enter at ANY prompt to cancel (profiles untouched).")
+        print("  FLEX SENSOR CALIBRATION  (notes are muted until you finish)")
+        print("  Saving replaces ALL sensors: any sensor that fails is turned off.")
+        print("  Type x + Enter at ANY prompt to cancel (nothing is changed).")
         print("=" * 60)
         self._show_prompt_straight()
         return True
@@ -212,14 +221,17 @@ class CalibrationSession:
                           else self.PROMPT_BENT)
             return
         avg = sum(values) / n
+        jitter = max(values) - min(values)   # peak-to-peak noise while still
 
         if self.state == self.COLLECT_STRAIGHT:
             self._straight_avg = avg
+            self._straight_jitter = jitter
             print(f"         Done: straight average = {avg:.1f} ADC ({n} samples)")
             self.state = self.PROMPT_BENT
             self._show_prompt_bent()
         else:
             self._bent_avg = avg
+            self._bent_jitter = jitter
             print(f"         Done: bent average = {avg:.1f} ADC ({n} samples)")
             self._measured[self.sensor] = (self._straight_avg, self._bent_avg)
             self._validate_sensor()
@@ -242,18 +254,23 @@ class CalibrationSession:
         rng = bent - straight
         adc_max = (1 << config.ADC_RESOLUTION_BITS) - 1
         margin = config.FLEX_RAIL_MARGIN_ADC
+        jitter = max(self._straight_jitter, self._bent_jitter)
+        need = max(config.CALIB_MIN_RANGE_ADC,
+                   config.CALIB_MIN_RANGE_NOISE_RATIO * jitter)
+        reason = None
         if any(v <= margin or v >= adc_max - margin for v in (straight, bent)):
+            reason = (f"it reads {straight:.0f} / {bent:.0f}, "
+                      f"which means a loose or shorted wire")
+        elif abs(rng) < need:
+            reason = (f"range is only {rng:+.1f} ADC, needs at least "
+                      f"±{need:.0f} (noise while still: {jitter:.0f} ADC)")
+        if reason:
             print()
-            print(f"  ! Flex{self.sensor+1} REJECTED: it reads {straight:.0f} / {bent:.0f}, "
-                  f"which means a loose or shorted wire.")
-            print(f"    Previous profile for this sensor is KEPT.")
-            self._measured[self.sensor] = None
-        elif abs(rng) < self.MIN_RANGE_ADC:
-            print()
-            print(f"  ! Flex{self.sensor+1} REJECTED: range is only {rng:+.1f} ADC "
-                  f"(needs at least ±{self.MIN_RANGE_ADC:.0f}).")
+            print(f"  ! Flex{self.sensor+1} REJECTED: {reason}.")
             print(f"    straight={straight:.1f}, bent={bent:.1f}")
-            print(f"    Previous profile for this sensor is KEPT.")
+            print(f"    This sensor will be TURNED OFF when you save. "
+                  f"Bend the finger fully, or check its wiring.")
+            self._rejected[self.sensor] = (straight, bent)
             self._measured[self.sensor] = None
         else:
             direction = "increases" if rng > 0 else "decreases"
@@ -276,34 +293,41 @@ class CalibrationSession:
                 direction = "increases" if rng > 0 else "decreases"
                 print(f"  Flex{i+1:<4} {s:>9.1f} {b:>9.1f} {rng:>+9.1f} {direction:<12}")
             else:
-                s, b = self._saved_ranges[i]
+                s, b = self._rejected[i] if self._rejected[i] else (0.0, 0.0)
                 rng = b - s
                 print(f"  Flex{i+1:<4} {s:>9.1f} {b:>9.1f} {rng:>+9.1f} "
-                      f"{'(kept old)':<12}")
+                      f"{'OFF (failed)':<12}")
 
     def _save(self):
-        applied = 0
+        # Every sensor is replaced: new range if it passed, OFF if it failed.
+        applied, disabled = 0, []
         for i in range(4):
             if self._measured[i] is not None:
                 s, b = self._measured[i]
                 self._cal.set_flex_straight(i, s)
                 self._cal.set_flex_bent(i, b)
                 applied += 1
-        if applied > 0:
-            self._cal.save(config.CALIBRATION_FILE)
-            print(f"\n  [Calib] {applied} sensor(s) calibrated and saved to "
-                  f"{config.CALIBRATION_FILE}")
-            print(f"  [Calib] The new calibration is active now.")
-        else:
-            print("\n  [Calib] No sensors passed validation. Nothing saved.")
+            else:
+                s, b = self._rejected[i] if self._rejected[i] else (None, None)
+                self._cal.disable_flex(i, s, b)
+                disabled.append(f"Flex{i+1}")
+        self._cal.save(config.CALIBRATION_FILE)
+        print(f"\n  [Calib] {applied} sensor(s) calibrated and saved to "
+              f"{config.CALIBRATION_FILE}")
+        if disabled:
+            print(f"  [Calib] Turned OFF (failed): {', '.join(disabled)}. "
+                  f"Press c to calibrate again.")
+        print(f"  [Calib] The new calibration is active now.")
+        self._acq.notes_muted = False
         self.state = self.FINISHED
         self.state = self.IDLE
         print(f"  [Calib] Returning to normal operation. Press d to verify.")
 
     def _cancel(self):
         self._acq.calib_sink = None
+        self._acq.notes_muted = False
         self.state = self.IDLE
-        print(f"\n  [Calib] Cancelled. Existing calibration profiles are untouched.")
+        print(f"\n  [Calib] Cancelled. Nothing was changed.")
 
 
 # =============================================================================
@@ -373,6 +397,10 @@ class AcquisitionThread(threading.Thread):
         # reading is appended to it, so calibration sees every packet.
         self.calib_sink = None
 
+        # Set by CalibrationSession: while True no notes are played.
+        self.notes_muted = False
+        self._was_muted  = False
+
     def run(self):
         self._t_start = time.perf_counter()
 
@@ -403,7 +431,19 @@ class AcquisitionThread(threading.Thread):
             processed["musical_state"] = musical_state
 
             # Phase 5: sound generation
-            self._midi.update(musical_state)
+            muted = self.notes_muted
+            if self._midi is not None:
+                if muted:
+                    if not self._was_muted:
+                        self._midi.all_notes_off()
+                else:
+                    if self._was_muted:
+                        # Leaving calibration: forget finger states so the
+                        # new calibration decides from scratch.
+                        self._mapping.reset()
+                    else:
+                        self._midi.update(musical_state)
+            self._was_muted = muted
 
             self.packets_total += 1
 

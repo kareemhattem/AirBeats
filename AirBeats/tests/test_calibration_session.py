@@ -32,6 +32,8 @@ class _SafeConfig:
     CALIBRATION_FILE = _tmp_cal
     ADC_RESOLUTION_BITS = config.ADC_RESOLUTION_BITS
     FLEX_RAIL_MARGIN_ADC = config.FLEX_RAIL_MARGIN_ADC
+    CALIB_MIN_RANGE_ADC = config.CALIB_MIN_RANGE_ADC
+    CALIB_MIN_RANGE_NOISE_RATIO = config.CALIB_MIN_RANGE_NOISE_RATIO
 ns["config"] = _SafeConfig
 _tmp_files = [_tmp_cal]
 
@@ -48,6 +50,7 @@ class FakeAcq:
     def __init__(self):
         self.last_processed = None
         self.calib_sink = None
+        self.notes_muted = False
         self._values = [320, 310, 315, 300]
 
     def set_pose(self, sensor, straight=True):
@@ -58,7 +61,7 @@ class FakeAcq:
         elif sensor == 1:
             self._values[1] = 300 if straight else 270
         elif sensor == 2:
-            self._values[2] = 320 if straight else 335
+            self._values[2] = 320 if straight else 345
         else:
             self._values[3] = 305 if straight else 345
 
@@ -121,6 +124,7 @@ def run_session(collect_ticks_override=None):
     ok = sess.start()
     assert ok, "start() failed"
     assert sess.is_active, "session should be active after start()"
+    assert acq.notes_muted, "notes must be muted while calibrating"
 
     for sensor in range(4):
         # --- Straight prompt: press Enter ---
@@ -151,6 +155,7 @@ def run_session(collect_ticks_override=None):
     # Press Enter to save
     sess.handle_command("")
     assert sess.state == CalibrationSession.IDLE, "Should return to IDLE after save"
+    assert not acq.notes_muted, "notes must be unmuted after saving"
     return cal
 
 
@@ -196,6 +201,7 @@ sess.handle_command("")  # enter COLLECT_STRAIGHT so calib_sink is active
 assert acq.calib_sink is not None, "calib_sink should be set during collection"
 sess.handle_command("x")
 assert sess.state == CalibrationSession.IDLE, "Cancel should return to IDLE"
+assert not acq.notes_muted, "Cancel must unmute notes"
 assert acq.calib_sink is None, "Cancel must clear calib_sink"
 assert (cal2.flex[0].straight_adc, cal2.flex[0].bent_adc) == orig_flex1, \
     "Cancel must not modify profiles"
@@ -254,11 +260,13 @@ for sensor in range(4):
 assert sess_rail.state == CalibrationSession.CONFIRM
 sess_rail.handle_command("")
 assert sess_rail.state == CalibrationSession.IDLE
-assert (cal_rail.flex[0].straight_adc, cal_rail.flex[0].bent_adc) == orig_rail_flex0, \
-    f"Rail Flex1 should keep old profile: {cal_rail.flex[0]}"
+assert not cal_rail.flex[0].is_calibrated, \
+    f"Rail Flex1 must be turned off, not keep its old profile: {cal_rail.flex[0]}"
+assert cal_rail.flex[0].to_percent(380) == 0.0, "A turned-off sensor must read 0%"
 assert abs(cal_rail.flex[1].straight_adc - 300) < 1.0, \
     "Non-rail sensors should still calibrate normally"
-print("PASS: Rail-reading sensor rejected, old profile kept")
+assert cal_rail.flex[1].is_calibrated
+print("PASS: Rail-reading sensor rejected and turned off")
 
 # ── Test rejection of tiny range ─────────────────────────────────────────────
 print()
@@ -293,11 +301,52 @@ assert sess.state == CalibrationSession.CONFIRM
 sess.handle_command("")  # save attempt
 assert sess.state == CalibrationSession.IDLE
 
-# All sensors should have been rejected (range 1 < MIN_RANGE_ADC 8)
-# The original profiles should still be there
-assert abs(cal3.flex[0].straight_adc - 307.0) < 0.1, \
-    f"Flex1 should keep old profile: {cal3.flex[0].straight_adc}"
-print("PASS: Tiny-range sensors rejected, old profiles kept")
+# All sensors are rejected (range 1 < CALIB_MIN_RANGE_ADC) and turned off:
+# the old profiles must NOT be kept.
+for f in cal3.flex:
+    assert not f.is_calibrated, f"{f.name} should be turned off: {f}"
+    assert f.to_percent(250) == 0.0 and f.to_percent(400) == 0.0
+print("PASS: Tiny-range sensors rejected and turned off (old profiles discarded)")
+
+# ── Test rejection of a range that is large but buried in noise ─────────────
+print()
+print("Testing noise rejection...")
+cal_n = Calibration()
+class NoisyAcq(FakeAcq):
+    # Straight jumps 310/320 while still (jitter 10, average 315); bent is
+    # 335. The 20 ADC range meets the absolute minimum but is less than
+    # 5 x 10 = 50, so the sensor must be rejected as too noisy.
+    _flip = 0
+    def tick(self):
+        NoisyAcq._flip ^= 1
+        if self._straight:
+            self._values[0] = 310 + (10 if NoisyAcq._flip else 0)
+        super().tick()
+    def set_pose(self, sensor, straight=True):
+        self._straight = straight and sensor == 0
+        if sensor == 0:
+            self._values[0] = 310 if straight else 335
+        else:
+            super().set_pose(sensor, straight=straight)
+acq_n = NoisyAcq(); acq_n._straight = False
+dash_n = FakeDashboard()
+timer_n = FakeTimer(dash_n, acq_n)
+sess_n = CalibrationSession(cal_n, acq_n, dash_n)
+acq_n.last_processed = {"flex": [320, 310, 315, 300], "pressure": 0, "timestamp_ms": 0}
+sess_n.start()
+for sensor in range(4):
+    acq_n.set_pose(sensor, straight=True)
+    sess_n.handle_command("")
+    while sess_n.state == CalibrationSession.COLLECT_STRAIGHT:
+        timer_n.run_pending(1)
+    acq_n.set_pose(sensor, straight=False)
+    sess_n.handle_command("")
+    while sess_n.state == CalibrationSession.COLLECT_BENT:
+        timer_n.run_pending(1)
+sess_n.handle_command("")
+assert not cal_n.flex[0].is_calibrated, "Noisy Flex1 must be turned off"
+assert all(f.is_calibrated for f in cal_n.flex[1:]), "Steady sensors must pass"
+print("PASS: Sensor whose range is buried in noise is turned off")
 
 # ── Test save/load round trip with new calibration ───────────────────────────
 print()

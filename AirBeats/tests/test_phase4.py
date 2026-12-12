@@ -3,7 +3,13 @@ import sys, os
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
+import config
 from music.mapping import MusicalMapping, SCALES, SCALE_NAMES
+
+# These tests check the threshold logic one packet at a time, so turn off
+# the startup guard and the 2-packet debounce (tested in test_note_guard.py).
+config.NOTE_DEBOUNCE_PACKETS = 1
+config.STARTUP_NOTE_GUARD_S  = 0.0
 
 print("=" * 60)
 print("Phase 4 Unit Tests — Musical Mapping")
