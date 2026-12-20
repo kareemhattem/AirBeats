@@ -11,8 +11,11 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import pyqtgraph as pg
+# Load PyQt6 first and tell pyqtgraph to use it (it otherwise picks whichever
+# Qt binding it finds first, or none in a badly built exe).
+os.environ.setdefault("PYQTGRAPH_QT_LIB", "PyQt6")
 from PyQt6.QtWidgets import QApplication
+import pyqtgraph as pg
 
 from gui.main_window import MainWindow
 
