@@ -45,6 +45,7 @@ def load_raw(path: str) -> list:
                 "seq": seq, "timestamp_us": t_us, "timestamp_ms": t_us // 1000,
                 "pressure": int(v[0]), "flex": [int(x) for x in v[1:5]],
                 "accelerometer": v[5:8], "gyroscope": v[8:11],
+                "fw_floating": None,
             })
     return packets
 

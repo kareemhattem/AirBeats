@@ -71,6 +71,8 @@ class AcquisitionThread(threading.Thread):
         # reading is appended to it, so calibration sees every packet.
         self.calib_sink = None
 
+        self._floating_prev = None
+
         # Set by CalibrationSession: while True no notes are played.
         self.notes_muted = False
         self._was_muted  = False
@@ -98,6 +100,18 @@ class AcquisitionThread(threading.Thread):
 
             # Phase 2: calibration + filtering
             processed = self._processor.process(raw)
+
+            floating = processed.get("sensor_floating")
+            if floating != self._floating_prev:
+                self._floating_prev = floating
+                bad = [n for n, f in zip(["Pressure", "Flex1", "Flex2", "Flex3", "Flex4"],
+                                         floating or []) if f]
+                if bad:
+                    print(f"[Sensors] Nothing connected on {', '.join(bad)}: "
+                          + ("muted (reads 0 %)." if config.FLOATING_GUARD
+                             else "guard is OFF, it may play notes."))
+                else:
+                    print("[Sensors] All analog channels connected.")
 
             # Phase 3: sensor fusion (orientation + motion features)
             fusion_data = self._fusion.update(processed)

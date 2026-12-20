@@ -14,6 +14,31 @@ Upload `Arduino/AirBeats_DAQ/AirBeats_DAQ.ino` again first. The app also works w
 firmware (it detects the 12-field lines), but then there are no sequence numbers, no CRC and no
 rate control.
 
+## Packaged app (AirBeats.exe)
+
+Run `build_exe.bat` in the `AirBeats` folder. It produces `dist\AirBeats.exe`, a single file of
+about 100 MB with no Python needed, and copies your `calibration.json` next to it. Copy that folder
+anywhere and double-click the exe. It keeps `recordings\`, `calibration.json`, `knn_training.npz`,
+`profiles\`, `reports\` and `AirBeats.log` next to itself. The first start takes a few seconds
+while it unpacks.
+
+## Disconnected-sensor guard
+
+An analog pin with nothing connected "floats": it picks up hum, your hand and the previous
+channel's voltage, so it looks like movement. Two checks catch it:
+
+1. **Firmware probe:** once a second per channel (and for every pin at power-up), the board turns on
+   the pin's internal pull-up for ~130 µs. A floating pin jumps to about 1023; a wired divider barely
+   moves. The board sends `FLOAT <mask>` text lines, so the packet format is unchanged.
+2. **Noise fallback** (works with the old firmware too): robust noise
+   `1.4826·median(|x[n]−2x[n−1]+x[n−2]|)/√6` above 20 ADC counts. The median matters: on a real
+   recording, a plain standard deviation flagged the pressure pad 27 % of the time during normal
+   presses. The median never did.
+
+A disconnected channel reads 0 %, so it cannot start notes or gestures, and a note it was holding is
+released. You see it as a red "Sensors" light, "NOTHING CONNECTED" in the Acquisition table and
+"no sensor" on the drawn hand. Turn it off with `FLOATING_GUARD` in Settings.
+
 ## A. DAQ upgrades
 
 | # | Feature | Where |

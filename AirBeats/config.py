@@ -66,9 +66,17 @@ ALL_CHANNEL_NAMES = (
 # Data logging
 # -----------------------------------------------------------------------------
 import os
+import sys
+
+# Folder for everything the app writes (recordings, calibration, KNN training,
+# profiles, reports). Normally the project folder; in the packaged AirBeats.exe
+# it is the folder the exe sits in (the exe's own files live in a temporary
+# folder that is deleted when it closes).
+BASE_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__)))
 
 # Recordings are saved inside the project folder so they travel with the project
-RECORDING_DIR = os.path.join(os.path.dirname(__file__), "recordings")
+RECORDING_DIR = os.path.join(BASE_DIR, "recordings")
 
 # CSV filename prefix — a timestamp is appended automatically
 RECORDING_PREFIX = "airbeats_raw"
@@ -80,7 +88,7 @@ import os as _os
 
 # Path to the saved calibration JSON file.
 # If the file does not exist the system uses the built-in defaults.
-CALIBRATION_FILE = _os.path.join(_os.path.dirname(__file__), "calibration.json")
+CALIBRATION_FILE = _os.path.join(BASE_DIR, "calibration.json")
 
 # Number of stationary samples to collect for IMU bias calibration.
 # At 50 Hz: 150 samples = 3 seconds of still hand.
@@ -308,12 +316,12 @@ PRESSURE_R_FIXED_OHM = 10_000.0
 KNN_ENABLED          = True
 KNN_K                = 7
 KNN_PLAY_PROBABILITY = 0.6
-KNN_TRAINING_FILE    = os.path.join(os.path.dirname(__file__), "knn_training.npz")
+KNN_TRAINING_FILE    = os.path.join(BASE_DIR, "knn_training.npz")
 
 # -----------------------------------------------------------------------------
 # Settings profiles (written by the GUI Settings window)
 # -----------------------------------------------------------------------------
-PROFILE_DIR = os.path.join(os.path.dirname(__file__), "profiles")
+PROFILE_DIR = os.path.join(BASE_DIR, "profiles")
 SETTINGS_KEYS = [
     "SERIAL_PORT", "SAMPLE_RATE_HZ", "SERIAL_PROTOCOL",
     "EMA_ALPHA", "MA_WINDOW", "BUTTERWORTH_CUTOFF_HZ", "MEDIAN_WINDOW",
@@ -322,6 +330,7 @@ SETTINGS_KEYS = [
     "FLEX_DEADBAND_ADC", "MIN_VELOCITY", "DEFAULT_VOLUME", "PITCH_BEND_RANGE_DEG",
     "KNN_ENABLED", "KNN_K", "KNN_PLAY_PROBABILITY",
     "FLEX_R_FIXED_OHM", "PRESSURE_R_FIXED_OHM",
+    "FLOATING_GUARD", "FLOATING_NOISE_ADC",
 ]
 
 
@@ -345,3 +354,14 @@ def _load_active_profile():
 
 
 ACTIVE_PROFILE = _load_active_profile()
+
+# -----------------------------------------------------------------------------
+# Disconnected-sensor guard (processing/sensor_health.py)
+# -----------------------------------------------------------------------------
+# A channel with nothing connected "floats" and looks like movement. When the
+# guard is on, such a channel reads 0 % so it cannot play notes.
+FLOATING_GUARD     = True
+# Robust sample-to-sample noise (ADC counts, median based) above which a
+# channel counts as disconnected. Wired sensors measured 0.6-13 (worst: a
+# loose contact). Only a fallback: the firmware's pull-up probe is the main check.
+FLOATING_NOISE_ADC = 20.0

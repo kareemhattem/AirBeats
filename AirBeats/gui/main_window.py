@@ -442,7 +442,7 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         self.lights = {k: StatusLight(k) for k in
-                       ("Serial link", "Sample rate", "Packet loss", "Audio",
+                       ("Serial link", "Sample rate", "Packet loss", "Sensors", "Audio",
                         "Calibration", "IMU", "KNN note gate", "Recording")}
         for l in self.lights.values():
             lay.addWidget(l)
@@ -540,8 +540,10 @@ class MainWindow(QMainWindow):
         m = self.engine.mapping
         ms = p.get("musical_state", {})
         notes = [m._midi_note_for_finger(i, 0) for i in range(4)]
+        fl = p.get("sensor_floating") or [False] * 5
+        labels = ["no sensor" if fl[i + 1] else note_name(n) for i, n in enumerate(notes)]
         self.hand.set_state(p.get("flex_pct") or [0] * 4, list(m._finger_active),
-                            [note_name(n) for n in notes], ms.get("knn_probs"))
+                            labels, ms.get("knn_probs"))
         self.gesture.set_state(p.get("gesture_name", "UNKNOWN"),
                                p.get("gesture_confidence", 0.0),
                                p.get("gesture_candidate", ""))
@@ -597,7 +599,8 @@ class MainWindow(QMainWindow):
         self.connect_btn.setText("Disconnect" if e.status in ("live", "replay", "connecting")
                                  else "Connect")
         self.rec_btn.setText("■ Stop" if e.logger.is_recording else "● Record")
-        self.statusBar().showMessage(f"{e.status}  {self.lights['Serial link'].text.text()}")
+        detail = self.lights["Serial link"].text.text()
+        self.statusBar().showMessage(e.status if detail == e.status else f"{e.status}  ·  {detail}")
 
     def _update_quality(self):
         if self.last is None:
@@ -617,7 +620,9 @@ class MainWindow(QMainWindow):
             sat = len(recent) and ((i and recent.min() <= 2)
                                    or recent.max() >= config.ADC_MAX - 2)
             used = f"{x.min():.0f}–{x.max():.0f}" if len(x) else "—"
-            status, col = (("SATURATED (0/1023): wire?", RED) if sat else
+            floating = (p.get("sensor_floating") or [False] * 5)[i]
+            status, col = (("NOTHING CONNECTED (muted)", RED) if floating else
+                           ("SATURATED (0/1023): wire?", RED) if sat else
                            ("noisy", YELLOW) if snr < 20 else ("OK", GREEN))
             vals = [str(int(x[-1])) if len(x) else "—", f"{volts[i]:.3f} V",
                     format_ohms(ohms[i]), f"{noise:.2f}",
@@ -646,6 +651,15 @@ class MainWindow(QMainWindow):
         else:
             L["Sample rate"].set(GREY, "no data")
             L["Packet loss"].set(GREY, "no data")
+        fl = (self.last or {}).get("sensor_floating")
+        if fl is None or st not in ("live", "replay"):
+            L["Sensors"].set(GREY, "no data")
+        elif any(fl):
+            bad = [n for n, f in zip(ANALOG, fl) if f]
+            L["Sensors"].set(RED, "nothing connected: " + ", ".join(bad)
+                             + (" (muted)" if config.FLOATING_GUARD else " (guard OFF)"))
+        else:
+            L["Sensors"].set(GREEN, "all 5 analog channels connected")
         L["Audio"].set(GREEN if e.synth.is_running else RED,
                        f"{e.synth.instrument_name}, {e.synth.active_note_count} voices"
                        if e.synth.is_running else "no audio device")
@@ -920,8 +934,7 @@ class MainWindow(QMainWindow):
         from analysis import analyze as an
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            out = an.build_report(self.report_paths, os.path.join(os.path.dirname(config.__file__),
-                                                                  "reports"))
+            out = an.build_report(self.report_paths, os.path.join(config.BASE_DIR, "reports"))
         finally:
             QApplication.restoreOverrideCursor()
         QDesktopServices.openUrl(QUrl.fromLocalFile(out))

@@ -64,6 +64,8 @@ import numpy as np
 from scipy import signal
 
 from processing.units import analog_units
+from processing.sensor_health import FloatingDetector
+import config
 
 
 # =============================================================================
@@ -404,6 +406,7 @@ class SignalProcessor:
         self._filter_name  = "None"
         self._filter_params= {}
         self._filter_class = None
+        self.floating = FloatingDetector()
 
     def set_filter(self, filter_class, **kwargs):
         """
@@ -454,6 +457,21 @@ class SignalProcessor:
         """
         # Step 1: Calibration
         cal_packet = self._cal.apply(raw_packet)
+
+        # Disconnected-sensor guard: a floating channel reads 0 %, so it can
+        # neither start a note nor take part in a gesture.
+        floating = self.floating.update([raw_packet["pressure"]] + list(raw_packet["flex"]),
+                                        raw_packet.get("fw_floating"))
+        cal_packet["sensor_floating"] = floating
+        cal_packet["sensor_noise"] = list(self.floating.noise)
+        if config.FLOATING_GUARD:
+            if floating[0]:
+                cal_packet["pressure_pct"] = 0.0
+            flex_pct = list(cal_packet["flex_pct"])
+            for i in range(4):
+                if floating[i + 1]:
+                    flex_pct[i] = 0.0
+            cal_packet["flex_pct"] = flex_pct
 
         # Physical units: volts and sensor ohms for pressure + flex1..4
         volts, ohms = analog_units(raw_packet["pressure"], raw_packet["flex"])

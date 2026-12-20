@@ -99,6 +99,9 @@ class SerialReader:
         self.stats    = LinkStats(config.LINK_STATS_WINDOW_S)
         self.bytes_received = 0
         self.legacy_firmware = False   # True once a 12-field line is seen
+        # Floating (nothing connected) channels reported by the firmware's
+        # pull-up probe: [pressure, flex1..4], None until the first report.
+        self.fw_floating = None
         self._buf = bytearray()
         self._serial = None          # serial.Serial instance, set in connect()
         self._connected = False
@@ -143,6 +146,7 @@ class SerialReader:
 
             self._connected = True
             self.stats.reset()
+            self.fw_floating = None
             # The board starts at 50 Hz CSV after every reset: tell it ours.
             self.send_command("MODE BIN" if self.protocol == "binary" else "MODE CSV")
             self.send_command(f"RATE {self.rate_hz}")
@@ -228,7 +232,14 @@ class SerialReader:
         return self._parse_line(line)
 
     def _is_text_message(self, line: str) -> bool:
-        """READY / OK / ERROR / blank lines are messages, not data."""
+        """READY / OK / FLOAT / ERROR / blank lines are messages, not data."""
+        if line.startswith("FLOAT"):
+            try:
+                mask = int(line.split()[1])
+                self.fw_floating = [bool(mask >> i & 1) for i in range(5)]
+            except (IndexError, ValueError):
+                pass
+            return True
         if not line or line.startswith(("READY", "OK", "ERROR")):
             if line.startswith(("ERROR", "OK")):
                 print(f"[SerialReader] Arduino reported: {line}")
@@ -294,6 +305,7 @@ class SerialReader:
             "flex"         : flex,
             "accelerometer": accel,
             "gyroscope"    : gyro,
+            "fw_floating"  : self.fw_floating,
         }
 
     # -------------------------------------------------------------------------

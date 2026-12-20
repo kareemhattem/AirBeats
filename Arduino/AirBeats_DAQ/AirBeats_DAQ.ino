@@ -35,7 +35,13 @@
 //    MODE CSV    text packets
 //    MODE BIN    binary packets
 //
-// Text lines (READY, OK ..., ERROR:...) may appear in either mode.
+// Floating-input check: once per second per channel the pin's internal
+// pull-up is switched on for ~130 us and the pin is read. A pin with nothing
+// connected jumps to ~1023; a wired divider (34k / 10k to GND) barely moves.
+// The result is sent as a text line "FLOAT <mask>" (bit 0 = A0 ... bit 4 =
+// A4) whenever it changes and every 2 s, so the packet format is unchanged.
+//
+// Text lines (READY, OK ..., FLOAT ..., ERROR:...) may appear in either mode.
 // Timer1 is taken over for the sample clock: do not use analogWrite on
 // pins 11/12 or tone() in this sketch.
 // Baud rate: 115200
@@ -84,6 +90,16 @@ bool     binaryMode   = false;
 
 char cmdBuf[32];
 uint8_t cmdLen = 0;
+
+// Floating-input check state
+static const int   ANALOG_PINS[5]       = {A0, A1, A2, A3, A4};
+static const int   FLOAT_THRESHOLD_ADC  = 1000;
+uint8_t       floatMask      = 0;     // confirmed floating channels
+uint8_t       floatSuspect   = 0;     // first positive probe, awaiting confirm
+uint8_t       probeChannel   = 0;
+uint16_t      probeCountdown = 0;
+uint8_t       lastSentMask   = 0xFF;
+unsigned long lastFloatSent  = 0;
 
 // -----------------------------------------------------------------------------
 // Timer1 compare-match interrupt: the sample clock
@@ -148,6 +164,15 @@ void setup() {
     // Do NOT halt: the flex and pressure sensors still work without the IMU.
     // Check SDA (pin 20), SCL (pin 21), VCC and GND.
     Serial.println("ERROR:IMU_INIT_FAILED");
+  }
+
+  // Probe every analog pin now (twice), so the very first FLOAT report is
+  // already right and a floating pin is muted from the first packet.
+  for (uint8_t ch = 0; ch < 5; ch++) {
+    if (pullupReading(ANALOG_PINS[ch]) >= FLOAT_THRESHOLD_ADC &&
+        pullupReading(ANALOG_PINS[ch]) >= FLOAT_THRESHOLD_ADC) {
+      floatMask |= 1 << ch;
+    }
   }
 
   Serial.println("READY");
@@ -224,6 +249,52 @@ int readAnalog(int pin) {
   return (int)((sum + adcSamples / 2) / adcSamples);
 }
 
+// -----------------------------------------------------------------------------
+// probeFloating: test one channel per call, spread so every channel is tested
+// about once a second. Called right after the channel was read, so the tiny
+// charge the pull-up adds to a wired pin's 0.1 uF capacitor (~16 counts,
+// decaying with tau ~1.4 ms) is gone long before its next reading.
+// A channel is reported floating (or wired again) after 2 probes that agree.
+// -----------------------------------------------------------------------------
+int pullupReading(int pin) {
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(20);
+  int v = analogRead(pin);
+  pinMode(pin, INPUT);
+  return v;
+}
+
+void probeFloating() {
+  uint16_t every = sampleRateHz / 5;          // 5 channels per second
+  if (every == 0) every = 1;
+  if (++probeCountdown >= every) {
+    probeCountdown = 0;
+    uint8_t ch  = probeChannel;
+    uint8_t bit = 1 << ch;
+    bool floating = pullupReading(ANALOG_PINS[ch]) >= FLOAT_THRESHOLD_ADC;
+    bool current  = floatMask & bit;
+    if (floating != current) {
+      if (floatSuspect & bit) {               // second probe agrees: switch
+        floatMask ^= bit;
+        floatSuspect &= ~bit;
+      } else {
+        floatSuspect |= bit;
+      }
+    } else {
+      floatSuspect &= ~bit;
+    }
+    probeChannel = (probeChannel + 1) % 5;
+  }
+
+  unsigned long now = millis();
+  if (floatMask != lastSentMask || now - lastFloatSent >= 2000) {
+    Serial.print("FLOAT ");
+    Serial.println(floatMask);
+    lastSentMask  = floatMask;
+    lastFloatSent = now;
+  }
+}
+
 static void put16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
 static void put32(uint8_t *p, uint32_t v) {
   p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = v >> 24;
@@ -256,6 +327,8 @@ void sendPacket(uint16_t seq, uint32_t tUs) {
     Wire.clearWireTimeoutFlag();
     Serial.println("ERROR:IMU_I2C_TIMEOUT");
   }
+
+  probeFloating();
 
   if (binaryMode) {
     uint8_t f[FRAME_LEN];
