@@ -77,6 +77,13 @@ class SerialReader:
 
         Returns True if the connection succeeded, False otherwise.
         """
+        # Close a previous (dead) handle before reopening, e.g. on reconnect.
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
         try:
             self._serial = serial.Serial(
                 port=self.port,
@@ -91,10 +98,14 @@ class SerialReader:
             print("[SerialReader] Waiting for Arduino READY signal...")
             self._wait_for_ready()
 
+            # Drop anything still buffered from before READY (partial lines,
+            # boot noise) so the first packet we parse is a whole, fresh one.
+            self._serial.reset_input_buffer()
+
             self._connected = True
             return True
 
-        except serial.SerialException as e:
+        except (serial.SerialException, OSError) as e:
             print(f"[SerialReader] ERROR: Could not open {self.port}: {e}")
             self._list_available_ports()
             return False
@@ -127,7 +138,10 @@ class SerialReader:
 
         try:
             raw_line = self._serial.readline()
-        except serial.SerialException as e:
+        except (serial.SerialException, OSError) as e:
+            # USB cable pulled, or the board reset/browned out (for example a
+            # short on the 5V rail while rewiring). The acquisition thread
+            # sees is_connected == False and reconnects.
             print(f"[SerialReader] Serial read error: {e}")
             self._connected = False
             return None
@@ -208,6 +222,16 @@ class SerialReader:
             self.packets_malformed += 1
             if self.packets_malformed <= 5 or self.packets_malformed % 100 == 0:
                 print(f"[SerialReader] Parse error on '{line}': {e}")
+            return None
+
+        # A real 10-bit reading is always 0-1023. Anything else is a corrupted
+        # line (e.g. two packets glued together in a way that still splits
+        # into 12 fields) and would be read as a huge bend or press.
+        adc_values = [packet["pressure"]] + packet["flex"]
+        if any(v < config.ADC_MIN or v > config.ADC_MAX for v in adc_values):
+            self.packets_malformed += 1
+            if self.packets_malformed <= 5 or self.packets_malformed % 100 == 0:
+                print(f"[SerialReader] Out-of-range ADC value in '{line}'")
             return None
 
         self.packets_received += 1

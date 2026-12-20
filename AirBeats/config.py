@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------
 # Serial / Arduino
 # -----------------------------------------------------------------------------
-SERIAL_PORT      = "COM7"     # <-- Change only this if the port changes
+SERIAL_PORT      = "COM3"     # <-- Change only this if the port changes (Mega shows as COM3 on this PC)
 SERIAL_BAUD      = 115200
 SERIAL_TIMEOUT_S = 0.1         # Seconds before a read() call gives up.
                                # At 50 Hz (20 ms/sample), 0.1 s = 5 sample
@@ -41,6 +41,12 @@ NUM_ANALOG_CHANNELS  = len(ANALOG_CHANNEL_NAMES)
 # -----------------------------------------------------------------------------
 # Accelerometer: g (gravitational units, ~9.81 m/s^2 per unit)
 # Gyroscope    : degrees per second
+# Set to True when the MPU-6050 is wired up. While False the wiring check
+# does not warn about the IMU reading all zeros (the firmware sends 0s when
+# no IMU answers). Hand tilt, pitch bend and the 'g' / 'z' commands do
+# nothing without it; the fingers and pressure pad work normally.
+IMU_CONNECTED = False
+
 IMU_CHANNEL_NAMES = ["AccelX", "AccelY", "AccelZ", "GyroX", "GyroY", "GyroZ"]
 NUM_IMU_CHANNELS  = len(IMU_CHANNEL_NAMES)
 
@@ -130,6 +136,20 @@ GESTURE_CLOSE_THRESHOLD = 0.7
 # Such readings count as 0% bend instead of 100%.
 FLEX_RAIL_MARGIN_ADC = 5
 
+# Dead band (ADC counts) around the calibrated straight value. A reading
+# within this many counts of straight is 0% bend; beyond it the bend scales
+# from 0% to 100% at the bent value. With flex sensors that move only ~8-10
+# counts, ±2 counts of noise would otherwise read as 25-35% bent and start
+# notes on a straight finger. Set to 0 to turn off.
+FLEX_DEADBAND_ADC = 3
+
+# A reading further past the calibrated bent value than
+# max(range, FLEX_GLITCH_MARGIN_ADC) counts cannot come from bending: it is a
+# loose contact pulling the pin toward 0 (the 16-read average and the
+# capacitor turn a dropout into an in-between value like 150, not 0). Such a
+# reading counts as 0% instead of 100%, so it cannot start a note.
+FLEX_GLITCH_MARGIN_ADC = 20
+
 # Hand tilt threshold (degrees from level).
 GESTURE_TILT_THRESHOLD  = 30.0
 
@@ -184,14 +204,6 @@ NOTE_DEBOUNCE_PACKETS = 2
 # No note can start during this many seconds after connecting, while the
 # readings and the IMU reference settle. A finger already bent then plays.
 STARTUP_NOTE_GUARD_S = 1.0
-
-# Calibration acceptance (the 'c' command). A flex sensor passes only if its
-# straight-to-bent range is at least CALIB_MIN_RANGE_ADC counts AND at least
-# CALIB_MIN_RANGE_NOISE_RATIO times the jitter (max - min) seen while it was
-# held still. A sensor that fails is DISABLED (it plays nothing); its old
-# calibration is never kept.
-CALIB_MIN_RANGE_ADC         = 20.0
-CALIB_MIN_RANGE_NOISE_RATIO = 5.0
 
 # Fixed piano note per finger (MIDI numbers), for Fur Elise:
 #   Flex1 = E5 (76), Flex2 = D#5 (75), Flex3 = B4 (71), Flex4 = A4 (69)

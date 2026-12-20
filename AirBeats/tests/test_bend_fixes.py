@@ -294,7 +294,7 @@ try:
     assert acq.calib_sink is not None
     _drive_collection(dash, acq, n_samples=4)
     assert sess.state == main.CalibrationSession.PROMPT_BENT
-    assert sess._straight_avg == 310.0, f"Expected 310.0 from calib_sink, got {sess._straight_avg}"
+    assert sess._straight_val == 310.0, f"Expected 310.0 from calib_sink, got {sess._straight_val}"
     assert acq.calib_sink is None
 
     # 7b. Zero samples -> message printed, returns to same prompt state
@@ -318,36 +318,40 @@ try:
     assert acq.calib_sink is None
     assert (cal.flex[0].straight_adc, cal.flex[0].bent_adc) == orig_s0
 
-    # 7d. Rail pose rejection turns the sensor off (old profile is NOT kept)
+    # 7d. Nothing is ever rejected. A pose that reads only rail values (loose
+    #     wire the whole time) asks again; small ranges are saved as measured.
     cal_rail = Calibration()
     acq_r = _FakeAcq()
     dash_r = _FakeDashboard()
     sess_r = main.CalibrationSession(cal_rail, acq_r, dash_r)
     sess_r.start()
-    poses = [
-        ([3, 300, 320, 305], [380, 300, 320, 305]),     # sensor 0 low rail -> reject
-        ([310, 300, 320, 305], [310, 1020, 320, 305]),  # sensor 1 high rail -> reject
-        ([310, 300, 320, 305], [310, 300, 350, 305]),   # sensor 2 valid
-        ([310, 300, 320, 305], [310, 300, 320, 360]),   # sensor 3 valid
-    ]
-    for s_vals, b_vals in poses:
-        acq_r.current_flex = s_vals
+
+    def _pose(vals, n=4):
+        acq_r.current_flex = vals
         sess_r.handle_command("")
-        _drive_collection(dash_r, acq_r, n_samples=4)
-        acq_r.current_flex = b_vals
-        sess_r.handle_command("")
-        _drive_collection(dash_r, acq_r, n_samples=4)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _drive_collection(dash_r, acq_r, n_samples=n)
+        return buf.getvalue()
+
+    out = _pose([3, 300, 320, 305])                      # sensor 0 straight: all rail
+    assert "loose" in out, out
+    assert sess_r.state == main.CalibrationSession.PROMPT_STRAIGHT
+    _pose([310, 300, 320, 305])                          # wire fixed: measured
+    _pose([380, 300, 320, 305])
+    _pose([310, 300, 320, 305])                          # sensor 1
+    out = _pose([310, 1020, 320, 305])                   # bent: all rail -> retry
+    assert sess_r.state == main.CalibrationSession.PROMPT_BENT
+    _pose([310, 270, 320, 305])
+    _pose([310, 300, 320, 305]); _pose([310, 300, 321, 305])   # sensor 2: range 1
+    _pose([310, 300, 320, 305]); _pose([310, 300, 320, 360])   # sensor 3
     assert sess_r.state == main.CalibrationSession.CONFIRM
-    assert sess_r._measured[0] is None
-    assert sess_r._measured[1] is None
-    assert sess_r._measured[2] == (320.0, 350.0)
-    assert sess_r._measured[3] == (305.0, 360.0)
     sess_r.handle_command("")  # save
-    assert not cal_rail.flex[0].is_calibrated
-    assert not cal_rail.flex[1].is_calibrated
-    assert cal_rail.flex[0].to_percent(380) == 0.0
-    assert cal_rail.flex[2].is_calibrated
-    assert (cal_rail.flex[2].straight_adc, cal_rail.flex[2].bent_adc) == (320.0, 350.0)
+    expected = [(310.0, 380.0), (300.0, 270.0), (320.0, 321.0), (305.0, 360.0)]
+    for i, (st, bt) in enumerate(expected):
+        f = cal_rail.flex[i]
+        assert f.is_calibrated, f"Flex{i+1} must be used, never turned off"
+        assert (f.straight_adc, f.bent_adc) == (st, bt), (i, f)
 finally:
     config.CALIBRATION_FILE = orig_cal_file
     main.CalibrationSession.COLLECT_TICKS = orig_ticks
@@ -360,6 +364,8 @@ raw_pkt_1 = {"flex": [311, 295, 322, 318], "pressure": 0, "timestamp_ms": 1}
 raw_pkt_2 = {"flex": [312, 296, 323, 319], "pressure": 0, "timestamp_ms": 2}
 
 class _FakeReader:
+    is_connected = True   # the thread reconnects when this is False
+
     def __init__(self):
         self.calls = 0
 

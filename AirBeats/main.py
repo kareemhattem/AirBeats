@@ -78,16 +78,20 @@ _FILTER_CYCLE = [
 # does not play anything.
 #
 # New values are held in a temp list and applied when the user confirms.
-# Saving REPLACES every sensor: a sensor that passed gets its new range, and
-# a sensor that failed is DISABLED (reads 0%, plays nothing). The old
-# calibration is never kept for a sensor that was just measured.
+# Saving REPLACES every sensor with what was just measured. Nothing is ever
+# rejected: the latest calibration is always the one used. A very small
+# range only prints a hint.
 # Cancelling (x + Enter) aborts the session before anything is applied.
 #
-# Validation: a sensor passes only if |bent - straight| is at least
-# config.CALIB_MIN_RANGE_ADC and at least config.CALIB_MIN_RANGE_NOISE_RATIO
-# times the jitter seen while the finger was held still.
+# Each pose value is the MEDIAN of the 2-second sample, after dropping
+# readings at the ADC rails (a loose contact reads 0). The median ignores a
+# finger still settling into position and the odd glitch, which used to
+# wreck the average and the old max-min "noise" check.
 
 class CalibrationSession:
+    # Ranges smaller than this (ADC counts) get a hint, never a rejection.
+    SMALL_RANGE_HINT_ADC = 12
+
     # Collection parameters
     COLLECT_INTERVAL_MS = 50     # 20 Hz sampling of the acquisition stream
     COLLECT_TICKS      = 40     # 40 x 50 ms = 2 seconds per pose
@@ -102,10 +106,8 @@ class CalibrationSession:
         self._dashboard  = dashboard
         self.state       = self.IDLE
         self.sensor      = 0
-        # temp storage: list of (straight_avg, bent_avg) or None if rejected
+        # temp storage: list of (straight, bent) per sensor
         self._measured   = [None, None, None, None]
-        # (straight, bent) of sensors that failed validation → disabled on save
-        self._rejected   = [None, None, None, None]
         self._samples    = []
         self._tick_count = 0
 
@@ -125,12 +127,11 @@ class CalibrationSession:
         self.state  = self.PROMPT_STRAIGHT
         self.sensor = 0
         self._measured = [None, None, None, None]
-        self._rejected = [None, None, None, None]
         self._acq.notes_muted = True
         print()
         print("=" * 60)
         print("  FLEX SENSOR CALIBRATION  (notes are muted until you finish)")
-        print("  Saving replaces ALL sensors: any sensor that fails is turned off.")
+        print("  Saving replaces ALL four sensors with the new measurements.")
         print("  Type x + Enter at ANY prompt to cancel (nothing is changed).")
         print("=" * 60)
         self._show_prompt_straight()
@@ -210,31 +211,41 @@ class CalibrationSession:
 
     def _finish_collection(self):
         self._acq.calib_sink = None
-        values = [row[self.sensor] for row in self._samples
-                  if self.sensor < len(row)]
+        adc_max = (1 << config.ADC_RESOLUTION_BITS) - 1
+        margin = config.FLEX_RAIL_MARGIN_ADC
+        all_values = [row[self.sensor] for row in self._samples
+                      if self.sensor < len(row)]
+        # Readings at 0 / 1023 are a loose contact, not a bend: leave them out.
+        values = [v for v in all_values if margin < v < adc_max - margin]
+        dropped = len(all_values) - len(values)
         n = len(values)
         if n == 0:
-            # No packets arrived: never average nothing into 0.0.
-            print("         ! No readings arrived from the glove in 2 seconds.")
-            print("           Check the cable / port, then press Enter to retry.")
+            # Nothing usable to measure (no packets, or the wire was loose the
+            # whole time). Ask again instead of saving a meaningless 0.
+            if all_values:
+                print(f"         ! Flex{self.sensor+1} read {all_values[-1]} the whole "
+                      f"time: its wire is loose. Fix it, then press Enter to retry.")
+            else:
+                print("         ! No readings arrived from the glove in 2 seconds.")
+                print("           Check the cable / port, then press Enter to retry.")
             self.state = (self.PROMPT_STRAIGHT if self.state == self.COLLECT_STRAIGHT
                           else self.PROMPT_BENT)
             return
-        avg = sum(values) / n
-        jitter = max(values) - min(values)   # peak-to-peak noise while still
+        ordered = sorted(values)                     # median
+        mid = n // 2
+        value = float(ordered[mid] if n % 2 else
+                      (ordered[mid - 1] + ordered[mid]) / 2)
+        note = (f", ignored {dropped} loose-contact reading(s)" if dropped else "")
 
         if self.state == self.COLLECT_STRAIGHT:
-            self._straight_avg = avg
-            self._straight_jitter = jitter
-            print(f"         Done: straight average = {avg:.1f} ADC ({n} samples)")
+            self._straight_val = value
+            print(f"         Done: straight = {value:.1f} ADC ({n} samples{note})")
             self.state = self.PROMPT_BENT
             self._show_prompt_bent()
         else:
-            self._bent_avg = avg
-            self._bent_jitter = jitter
-            print(f"         Done: bent average = {avg:.1f} ADC ({n} samples)")
-            self._measured[self.sensor] = (self._straight_avg, self._bent_avg)
-            self._validate_sensor()
+            print(f"         Done: bent = {value:.1f} ADC ({n} samples{note})")
+            self._measured[self.sensor] = (self._straight_val, value)
+            self._report_sensor()
             self.sensor += 1
             if self.sensor >= 4:
                 self._show_summary()
@@ -246,36 +257,18 @@ class CalibrationSession:
                 self._show_prompt_straight()
 
     # ---------------------------------------------------------------------
-    # Validation
+    # Report (never rejects)
     # ---------------------------------------------------------------------
 
-    def _validate_sensor(self):
+    def _report_sensor(self):
         straight, bent = self._measured[self.sensor]
         rng = bent - straight
-        adc_max = (1 << config.ADC_RESOLUTION_BITS) - 1
-        margin = config.FLEX_RAIL_MARGIN_ADC
-        jitter = max(self._straight_jitter, self._bent_jitter)
-        need = max(config.CALIB_MIN_RANGE_ADC,
-                   config.CALIB_MIN_RANGE_NOISE_RATIO * jitter)
-        reason = None
-        if any(v <= margin or v >= adc_max - margin for v in (straight, bent)):
-            reason = (f"it reads {straight:.0f} / {bent:.0f}, "
-                      f"which means a loose or shorted wire")
-        elif abs(rng) < need:
-            reason = (f"range is only {rng:+.1f} ADC, needs at least "
-                      f"±{need:.0f} (noise while still: {jitter:.0f} ADC)")
-        if reason:
-            print()
-            print(f"  ! Flex{self.sensor+1} REJECTED: {reason}.")
-            print(f"    straight={straight:.1f}, bent={bent:.1f}")
-            print(f"    This sensor will be TURNED OFF when you save. "
-                  f"Bend the finger fully, or check its wiring.")
-            self._rejected[self.sensor] = (straight, bent)
-            self._measured[self.sensor] = None
-        else:
-            direction = "increases" if rng > 0 else "decreases"
-            print(f"         Flex{self.sensor+1} OK: range {rng:+.1f} ADC "
-                  f"(ADC {direction} when bent)")
+        direction = "increases" if rng > 0 else "decreases"
+        print(f"         Flex{self.sensor+1}: range {rng:+.1f} ADC "
+              f"(ADC {direction} when bent)")
+        if abs(rng) < self.SMALL_RANGE_HINT_ADC:
+            print(f"         (small range: the finger will be touchy. Bending "
+                  f"further gives it more room.)")
 
     # ---------------------------------------------------------------------
     # Summary / save / cancel
@@ -287,36 +280,20 @@ class CalibrationSession:
         print(f"  {'Sensor':<8} {'Straight':>9} {'Bent':>9} {'Range':>9} {'Direction':<12}")
         print(f"  {'-'*8} {'-'*9} {'-'*9} {'-'*9} {'-'*12}")
         for i in range(4):
-            if self._measured[i] is not None:
-                s, b = self._measured[i]
-                rng = b - s
-                direction = "increases" if rng > 0 else "decreases"
-                print(f"  Flex{i+1:<4} {s:>9.1f} {b:>9.1f} {rng:>+9.1f} {direction:<12}")
-            else:
-                s, b = self._rejected[i] if self._rejected[i] else (0.0, 0.0)
-                rng = b - s
-                print(f"  Flex{i+1:<4} {s:>9.1f} {b:>9.1f} {rng:>+9.1f} "
-                      f"{'OFF (failed)':<12}")
+            s, b = self._measured[i]
+            rng = b - s
+            direction = "increases" if rng > 0 else "decreases"
+            print(f"  Flex{i+1:<4} {s:>9.1f} {b:>9.1f} {rng:>+9.1f} {direction:<12}")
 
     def _save(self):
-        # Every sensor is replaced: new range if it passed, OFF if it failed.
-        applied, disabled = 0, []
+        # Every sensor is replaced with what was just measured.
         for i in range(4):
-            if self._measured[i] is not None:
-                s, b = self._measured[i]
-                self._cal.set_flex_straight(i, s)
-                self._cal.set_flex_bent(i, b)
-                applied += 1
-            else:
-                s, b = self._rejected[i] if self._rejected[i] else (None, None)
-                self._cal.disable_flex(i, s, b)
-                disabled.append(f"Flex{i+1}")
+            s, b = self._measured[i]
+            self._cal.set_flex_straight(i, s)
+            self._cal.set_flex_bent(i, b)
         self._cal.save(config.CALIBRATION_FILE)
-        print(f"\n  [Calib] {applied} sensor(s) calibrated and saved to "
+        print(f"\n  [Calib] All 4 sensors calibrated and saved to "
               f"{config.CALIBRATION_FILE}")
-        if disabled:
-            print(f"  [Calib] Turned OFF (failed): {', '.join(disabled)}. "
-                  f"Press c to calibrate again.")
         print(f"  [Calib] The new calibration is active now.")
         self._acq.notes_muted = False
         self.state = self.FINISHED
@@ -371,7 +348,8 @@ class AcquisitionThread(threading.Thread):
                  recognizer: GestureRecognizer,
                  mapping: MusicalMapping,
                  midi_engine: MidiEngine,
-                 packet_queue: queue.Queue, stop_event: threading.Event):
+                 packet_queue: queue.Queue, stop_event: threading.Event,
+                 calibration: Calibration = None):
         super().__init__(daemon=True, name="AcquisitionThread")
         self._reader     = reader
         self._logger     = logger
@@ -381,8 +359,12 @@ class AcquisitionThread(threading.Thread):
         self._mapping    = mapping
         self._midi       = midi_engine
         self._queue      = packet_queue
-        self._stop       = stop_event
+        self._stop_event       = stop_event
+        self._cal        = calibration
 
+        # Packets since the last (re)connect; the wiring check runs once
+        # WIRING_CHECK_PACKET packets in, when readings have settled.
+        self._packets_since_connect = 0
         self.packets_total   = 0
         self.packets_dropped = 0
         self._t_start        = None
@@ -404,10 +386,19 @@ class AcquisitionThread(threading.Thread):
     def run(self):
         self._t_start = time.perf_counter()
 
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
+            if not self._reader.is_connected:
+                self._reconnect()
+                continue
+
             raw = self._reader.read_packet()
             if raw is None:
                 continue
+
+            self._packets_since_connect += 1
+            if (self._cal is not None
+                    and self._packets_since_connect == WIRING_CHECK_PACKET):
+                print_wiring_check(self._cal, raw)
 
             sink = self.calib_sink
             if sink is not None:
@@ -459,12 +450,49 @@ class AcquisitionThread(threading.Thread):
             except queue.Full:
                 self.packets_dropped += 1
 
+    def _reconnect(self):
+        """
+        The serial link dropped (cable pulled, or the board reset after a
+        short on 5V). Before this, the loop spun at 100% CPU forever with no
+        data. Now: silence held notes, then retry every RECONNECT_DELAY_S.
+        """
+        if self._midi is not None:
+            self._midi.all_notes_off()
+        self._mapping.reset()
+        print(f"[Main] Glove disconnected. Retrying every "
+              f"{RECONNECT_DELAY_S:.0f} s...")
+        while not self._stop_event.is_set():
+            if self._reader.connect():
+                print("[Main] Glove reconnected.")
+                self._mapping.restart_guard()
+                self._packets_since_connect = 0
+                return
+            self._stop_event.wait(RECONNECT_DELAY_S)
+
     @property
     def measured_rate_hz(self) -> float:
         if self._t_start is None or self.packets_total == 0:
             return 0.0
         elapsed = time.perf_counter() - self._t_start
         return self.packets_total / elapsed if elapsed > 0 else 0.0
+
+
+# Wiring check runs on this packet after each connect (0.5 s at 50 Hz).
+WIRING_CHECK_PACKET = 25
+RECONNECT_DELAY_S   = 2.0
+
+
+def print_wiring_check(cal: Calibration, raw: dict):
+    """Print what looks wrong with the wiring/calibration, or that it is OK."""
+    warnings = cal.wiring_warnings(raw)
+    if not warnings:
+        print(f"[Wiring] OK: flex={raw['flex']} pressure={raw['pressure']}")
+        return
+    print()
+    print("[Wiring] CHECK THE GLOVE (readings with the hand at rest):")
+    for w in warnings:
+        print(f"  ! {w}")
+    print()
 
 
 # =============================================================================
@@ -554,7 +582,8 @@ def main():
     keyboard.start()
 
     acq_thread = AcquisitionThread(reader, logger, proc, fusion, recognizer,
-                                   mapping, midi_engine, packet_queue, stop_event)
+                                   mapping, midi_engine, packet_queue, stop_event,
+                                   calibration=cal)
     acq_thread.start()
 
     # Calibration session (state machine, driven by _periodic_check)
@@ -759,6 +788,8 @@ def main():
                     print(f"    Max flex% is {max_pct*100:.1f}% — above trigger threshold.")
                     n_held = sum(1 for v in flex_pct if v >= config.NOTE_ON_THRESHOLD)
                     print(f"    {n_held} finger(s) currently above trigger threshold.")
+                print("  WIRING CHECK (this packet):")
+                print_wiring_check(cal, p)
                 print("=" * 72)
                 print()
         elif cmd == "c":

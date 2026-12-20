@@ -47,3 +47,20 @@ On the Mega, I2C is on pins 20/21, **not** A4/A5, so A4 is free for Flex 4.
 - **Why the capacitors:** each 0.1 µF capacitor smooths electrical noise on its pin (time constant 34 kΩ × 0.1 µF ≈ 3.4 ms, far shorter than the 20 ms between samples, so it adds no noticeable delay). It also gives the Arduino's ADC a steady charge to sample from. That matters with 34 kΩ, because the ADC is designed for sources of 10 kΩ or less.
 - **Recalibrate after rewiring.** The readings are completely different now, so press `c` in the app and calibrate all four fingers. Until you do, the old calibration makes every finger read as straight, so nothing plays. Calibration handles any resistor value and either wiring direction.
 - Keep the glove still for the first second after power-up: the firmware calibrates the IMU then.
+
+## Checking the wiring
+
+Half a second after connecting, the app prints `[Wiring] OK` or a list of problems (also shown by the `d` command). With the hand at rest:
+
+| Message | What to check |
+|---|---|
+| Flex*N* reads ~0 | The sensor's wire to +5V or to its pin is loose. |
+| Flex*N* reads ~1023 | The 34 kΩ resistor from the pin to GND is loose or missing, or the sensor is shorted. |
+| Flex*N* reads X, calibration expects Y–Z | The wiring changed. Press `c` and recalibrate. |
+| Pressure (A0) reads ~1023 | The FSR is shorted, or the 10 kΩ resistor from A0 to GND is missing. |
+| IMU sends all zeros / `ERROR:IMU_INIT_FAILED` | SDA → pin 20, SCL → pin 21, VCC, GND. The flex and pressure sensors keep working without the IMU. |
+| `ERROR:IMU_I2C_TIMEOUT` (now and then) | A loose or long SDA/SCL wire. The firmware recovers by itself, but fix the wire. |
+
+If the USB cable is pulled or the board resets (for example after a short on the 5V rail), the app stops all notes and reconnects by itself every 2 s.
+
+Firmware needs Arduino AVR core 1.8.3 or newer (Boards Manager) for the I2C timeout.

@@ -92,7 +92,7 @@ class FlexCalibrationProfile:
         Both cases map correctly without needing to invert.
         """
         if not self.is_calibrated:
-            # Disabled: the last calibration rejected this sensor. It reads
+            # Never calibrated (only half-set during a session). It reads
             # as straight so it can never start a note.
             return 0.0
         if abs(self.range_adc) < 1.0:
@@ -106,7 +106,13 @@ class FlexCalibrationProfile:
         if (raw_adc <= config.FLEX_RAIL_MARGIN_ADC
                 or raw_adc >= adc_max - config.FLEX_RAIL_MARGIN_ADC):
             return 0.0
-        raw_norm = (raw_adc - self.straight_adc) / self.range_adc
+        # Distance moved toward "bent", in counts (negative = past straight).
+        moved = (raw_adc - self.straight_adc) * (1.0 if self.range_adc > 0 else -1.0)
+        span = abs(self.range_adc)
+        if moved > span + max(span, config.FLEX_GLITCH_MARGIN_ADC):
+            return 0.0   # loose-contact glitch, not a bend
+        db = min(config.FLEX_DEADBAND_ADC, span / 2)   # keep half the range usable
+        raw_norm = (moved - db) / (span - db)
         return max(0.0, min(1.0, raw_norm))
 
 
@@ -286,19 +292,6 @@ class Calibration:
         self.flex[sensor_index].straight_adc = raw_adc
         self.flex[sensor_index].is_calibrated = False   # Half done until bent set
 
-    def disable_flex(self, sensor_index: int, straight_adc: float = None,
-                     bent_adc: float = None):
-        """
-        Turn a flex sensor off (it reads 0% and plays nothing) until it is
-        calibrated again. The rejected measurements are stored for reference.
-        """
-        f = self.flex[sensor_index]
-        if straight_adc is not None:
-            f.straight_adc = straight_adc
-        if bent_adc is not None:
-            f.bent_adc = bent_adc
-        f.is_calibrated = False
-
     def set_flex_bent(self, sensor_index: int, raw_adc: float):
         """
         Record the current ADC reading as the fully bent (100%) endpoint.
@@ -365,6 +358,57 @@ class Calibration:
                   f"X={self.imu.accel_bias[0]:+.4f}  "
                   f"Y={self.imu.accel_bias[1]:+.4f}  "
                   f"Z={self.imu.accel_bias[2]:+.4f}")
+
+    # -------------------------------------------------------------------------
+    # Wiring check
+    # -------------------------------------------------------------------------
+
+    def wiring_warnings(self, raw_packet: dict) -> list:
+        """
+        Look at one raw packet (glove at rest) and return a plain-language
+        warning for every reading that points at a wiring or calibration
+        problem. An empty list means nothing looks wrong.
+
+        Flex divider (docs/WIRING.md): +5V -> flex -> pin -> 34k -> GND.
+          ~0 ADC    : no +5V through the sensor (loose sensor wire).
+          ~1023 ADC : no path to GND (loose 34k resistor) or a shorted sensor.
+        FSR on A0 reads ~0 at rest, which is normal; ~1023 means shorted.
+        """
+        warnings = []
+        adc_max = (1 << config.ADC_RESOLUTION_BITS) - 1
+        margin = config.FLEX_RAIL_MARGIN_ADC
+
+        for i, v in enumerate(raw_packet["flex"]):
+            name = f"Flex{i+1} (A{i+1})"
+            if v <= margin:
+                warnings.append(f"{name} reads {v}: no 5V through the sensor. "
+                                f"Check the sensor's wire to +5V and to A{i+1}.")
+            elif v >= adc_max - margin:
+                warnings.append(f"{name} reads {v}: no path to GND. Check the "
+                                f"34k resistor from A{i+1} to GND, or a "
+                                f"shorted sensor.")
+            else:
+                f = self.flex[i]
+                if f.is_calibrated:
+                    lo, hi = sorted((f.straight_adc, f.bent_adc))
+                    slack = max(50.0, abs(f.range_adc))
+                    if v < lo - slack or v > hi + slack:
+                        warnings.append(
+                            f"{name} reads {v}, but its calibration expects "
+                            f"{lo:.0f}-{hi:.0f}. The wiring changed: press c "
+                            f"to recalibrate, or this finger may never play.")
+
+        p = raw_packet["pressure"]
+        if p >= adc_max - margin:
+            warnings.append(f"Pressure (A0) reads {p}: the FSR is shorted or "
+                            f"the 10k resistor from A0 to GND is missing.")
+
+        if (config.IMU_CONNECTED
+                and all(abs(v) < 1e-6 for v in raw_packet["accelerometer"])
+                and all(abs(v) < 1e-6 for v in raw_packet["gyroscope"])):
+            warnings.append("IMU sends all zeros: it did not start. Check "
+                            "SDA -> pin 20, SCL -> pin 21, VCC and GND.")
+        return warnings
 
     # -------------------------------------------------------------------------
     # Noise and calibration diagnostics

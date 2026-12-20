@@ -32,6 +32,14 @@ static const int PIN_FLEX4    = A4;
 static const unsigned long SAMPLE_INTERVAL_MS = 20;   // 50 Hz
 static const unsigned long SERIAL_BAUD        = 115200;
 
+// Each analog value is the average of this many readings, taken after one
+// discarded reading (see readAnalog).
+static const int ADC_SAMPLES = 16;
+
+// I2C timeout. Without it, a loose SDA/SCL wire can freeze Wire forever and
+// the whole data stream stops. 3000 us is far longer than a normal read.
+static const unsigned long I2C_TIMEOUT_US = 3000;
+
 // -----------------------------------------------------------------------------
 // IMU instance
 // -----------------------------------------------------------------------------
@@ -41,6 +49,10 @@ AlashMPU mpu;
 // Timing state
 // -----------------------------------------------------------------------------
 unsigned long lastSampleTime = 0;
+
+// False if the IMU did not answer at startup. Analog sensors still stream;
+// the IMU fields are sent as 0.
+bool imuOk = false;
 
 // -----------------------------------------------------------------------------
 // Setup
@@ -53,21 +65,22 @@ void setup() {
 
   // Initialise I2C bus and IMU
   Wire.begin();
-  
-  if (!mpu.begin()) {
-    // Report failure and halt. Python will see only error lines, never valid
-    // packets, making the failure immediately visible.
-    Serial.println("ERROR:IMU_INIT_FAILED");
-    while (true) {
-      delay(1000);
-      Serial.println("ERROR:IMU_INIT_FAILED");
-    }
-  }
+  setI2cTimeout();
 
-  // Calibrate the IMU offsets. Keep the glove completely still during setup.
-  // The AlashMPU calibrate() function averages several readings to estimate
-  // gyroscope bias and accelerometer offset.
-  mpu.calibrate();
+  imuOk = mpu.begin();
+  setI2cTimeout();   // again, in case the library re-ran Wire.begin()
+
+  if (imuOk) {
+    // Calibrate the IMU offsets. Keep the glove completely still during setup.
+    // The AlashMPU calibrate() function averages several readings to estimate
+    // gyroscope bias and accelerometer offset.
+    mpu.calibrate();
+  } else {
+    // Do NOT halt: the flex and pressure sensors still work without the IMU,
+    // so keep streaming them and send 0 for the IMU fields. Check the IMU's
+    // SDA (pin 20), SCL (pin 21), VCC and GND wires.
+    Serial.println("ERROR:IMU_INIT_FAILED");
+  }
 
   // Tell the Python serial reader that the firmware is running and ready.
   Serial.println("READY");
@@ -88,6 +101,38 @@ void loop() {
 }
 
 // -----------------------------------------------------------------------------
+// setI2cTimeout
+// If an I2C transfer stalls (loose wire, noise on long glove wires), give up
+// after I2C_TIMEOUT_US and reset the bus instead of freezing the board.
+// Needs Arduino AVR core 1.8.3 or newer (Boards Manager). Not wrapped in
+// #if WIRE_HAS_TIMEOUT on purpose: core 1.8.8 has the function but does not
+// define that macro, so the guard would silently skip the timeout.
+// -----------------------------------------------------------------------------
+void setI2cTimeout() {
+  Wire.setWireTimeout(I2C_TIMEOUT_US, true);
+}
+
+// -----------------------------------------------------------------------------
+// readAnalog
+// The ADC has one sampling capacitor shared by all pins. With 34 kOhm flex
+// dividers (the ATmega2560 datasheet asks for 10 kOhm or less), the first
+// reading after switching pins can still hold some of the previous pin's
+// voltage. Discard it, then average ADC_SAMPLES readings to lower the noise.
+// The 0.1 uF capacitor on each pin does most of this work; this covers a
+// missing or badly placed capacitor. Cost: ~1.9 ms per pin, ~9.5 ms per packet
+// (of the 20 ms between packets). 16 readings halve the noise vs 4, which
+// matters when a finger only moves the reading by 15-30 counts.
+// -----------------------------------------------------------------------------
+int readAnalog(int pin) {
+  analogRead(pin);                 // discard: lets the sampling cap settle
+  long sum = 0;
+  for (int i = 0; i < ADC_SAMPLES; i++) {
+    sum += analogRead(pin);
+  }
+  return (int)((sum + ADC_SAMPLES / 2) / ADC_SAMPLES);
+}
+
+// -----------------------------------------------------------------------------
 // sendPacket
 // Reads all sensors and transmits one CSV line to the serial port.
 //
@@ -102,21 +147,31 @@ void loop() {
 void sendPacket(unsigned long timestamp_ms) {
 
   // Analog reads (10-bit ADC, 0-1023)
-  int pressure = analogRead(PIN_PRESSURE);
-  int flex1    = analogRead(PIN_FLEX1);
-  int flex2    = analogRead(PIN_FLEX2);
-  int flex3    = analogRead(PIN_FLEX3);
-  int flex4    = analogRead(PIN_FLEX4);
+  int pressure = readAnalog(PIN_PRESSURE);
+  int flex1    = readAnalog(PIN_FLEX1);
+  int flex2    = readAnalog(PIN_FLEX2);
+  int flex3    = readAnalog(PIN_FLEX3);
+  int flex4    = readAnalog(PIN_FLEX4);
 
   // IMU reads via AlashMPU
   // accelX/Y/Z : gravitational units (g)
   // gyroX/Y/Z  : degrees per second (deg/s)
-  float ax = mpu.accelX();
-  float ay = mpu.accelY();
-  float az = mpu.accelZ();
-  float gx = mpu.gyroX();
-  float gy = mpu.gyroY();
-  float gz = mpu.gyroZ();
+  float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
+  if (imuOk) {
+    ax = mpu.accelX();
+    ay = mpu.accelY();
+    az = mpu.accelZ();
+    gx = mpu.gyroX();
+    gy = mpu.gyroY();
+    gz = mpu.gyroZ();
+  }
+
+  // Report a stalled I2C read on its own line (Python prints ERROR lines and
+  // skips them), so a flaky IMU wire shows up instead of silently freezing.
+  if (Wire.getWireTimeoutFlag()) {
+    Wire.clearWireTimeoutFlag();
+    Serial.println("ERROR:IMU_I2C_TIMEOUT");
+  }
 
   // Transmit packet as comma-separated values, terminated by newline
   Serial.print(timestamp_ms);  Serial.print(',');

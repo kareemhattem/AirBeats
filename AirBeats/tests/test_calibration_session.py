@@ -32,8 +32,6 @@ class _SafeConfig:
     CALIBRATION_FILE = _tmp_cal
     ADC_RESOLUTION_BITS = config.ADC_RESOLUTION_BITS
     FLEX_RAIL_MARGIN_ADC = config.FLEX_RAIL_MARGIN_ADC
-    CALIB_MIN_RANGE_ADC = config.CALIB_MIN_RANGE_ADC
-    CALIB_MIN_RANGE_NOISE_RATIO = config.CALIB_MIN_RANGE_NOISE_RATIO
 ns["config"] = _SafeConfig
 _tmp_files = [_tmp_cal]
 
@@ -228,125 +226,82 @@ assert sess_zero.state == CalibrationSession.PROMPT_STRAIGHT, \
 assert acq_zero.calib_sink is None, "calib_sink should be cleared after zero-sample finish"
 print("PASS: Zero-sample collection returns to same prompt state")
 
-# ── Test rejection of rail readings ───────────────────────────────────────────
-print()
-print("Testing rail rejection...")
-cal_rail = Calibration()
-orig_rail_flex0 = (cal_rail.flex[0].straight_adc, cal_rail.flex[0].bent_adc)
+# ── Nothing is ever rejected ─────────────────────────────────────────────────
+# The latest measurements are always used. Loose-contact readings (0 / 1023)
+# are left out of the median; a pose that reads ONLY those asks again.
 
-class RailAcq(FakeAcq):
-    def set_pose(self, sensor, straight=True):
-        if sensor == 0:
-            self._values[0] = 2 if straight else 380  # <= FLEX_RAIL_MARGIN_ADC (5)
-        else:
-            super().set_pose(sensor, straight=straight)
+def _run_all(acq, cal):
+    dash = FakeDashboard()
+    timer = FakeTimer(dash, acq)
+    sess = CalibrationSession(cal, acq, dash)
+    acq.last_processed = {"flex": [320, 310, 315, 300], "pressure": 0, "timestamp_ms": 0}
+    sess.start()
+    for sensor in range(4):
+        for straight in (True, False):
+            acq.set_pose(sensor, straight=straight)
+            sess.handle_command("")
+            while sess.state in (CalibrationSession.COLLECT_STRAIGHT,
+                                 CalibrationSession.COLLECT_BENT):
+                timer.run_pending(1)
+    assert sess.state == CalibrationSession.CONFIRM, sess.state
+    sess.handle_command("")  # save
+    assert sess.state == CalibrationSession.IDLE
+    return sess
 
-acq_rail = RailAcq()
-dash_rail = FakeDashboard()
-timer_rail = FakeTimer(dash_rail, acq_rail)
-sess_rail = CalibrationSession(cal_rail, acq_rail, dash_rail)
 CalibrationSession.COLLECT_TICKS = 4
-acq_rail.last_processed = {"flex": [320, 310, 315, 300], "pressure": 0, "timestamp_ms": 0}
-sess_rail.start()
-for sensor in range(4):
-    acq_rail.set_pose(sensor, straight=True)
-    sess_rail.handle_command("")
-    while sess_rail.state == CalibrationSession.COLLECT_STRAIGHT:
-        timer_rail.run_pending(1)
-    acq_rail.set_pose(sensor, straight=False)
-    sess_rail.handle_command("")
-    while sess_rail.state == CalibrationSession.COLLECT_BENT:
-        timer_rail.run_pending(1)
-assert sess_rail.state == CalibrationSession.CONFIRM
-sess_rail.handle_command("")
-assert sess_rail.state == CalibrationSession.IDLE
-assert not cal_rail.flex[0].is_calibrated, \
-    f"Rail Flex1 must be turned off, not keep its old profile: {cal_rail.flex[0]}"
-assert cal_rail.flex[0].to_percent(380) == 0.0, "A turned-off sensor must read 0%"
-assert abs(cal_rail.flex[1].straight_adc - 300) < 1.0, \
-    "Non-rail sensors should still calibrate normally"
-assert cal_rail.flex[1].is_calibrated
-print("PASS: Rail-reading sensor rejected and turned off")
 
-# ── Test rejection of tiny range ─────────────────────────────────────────────
 print()
-print("Testing range rejection...")
-cal3 = Calibration()
-acq = FakeAcq()
-dash = FakeDashboard()
-
-# Override the fake to produce nearly identical straight/bent values
+print("Testing tiny range is kept...")
 class TinyRangeAcq(FakeAcq):
     def set_pose(self, sensor, straight=True):
         self._values[sensor] = 310 if straight else 311  # 1 ADC difference
-
-acq = TinyRangeAcq()
-timer = FakeTimer(dash, acq)
-sess = CalibrationSession(cal3, acq, dash)
-acq.last_processed = {"flex": [320, 310, 315, 300], "pressure": 0, "timestamp_ms": 0}
-sess.start()
-
-for sensor in range(4):
-    assert sess.state == CalibrationSession.PROMPT_STRAIGHT
-    acq.set_pose(sensor, straight=True)
-    sess.handle_command("")
-    while sess.state == CalibrationSession.COLLECT_STRAIGHT:
-        timer.run_pending(1)
-    acq.set_pose(sensor, straight=False)
-    sess.handle_command("")
-    while sess.state == CalibrationSession.COLLECT_BENT:
-        timer.run_pending(1)
-
-assert sess.state == CalibrationSession.CONFIRM
-sess.handle_command("")  # save attempt
-assert sess.state == CalibrationSession.IDLE
-
-# All sensors are rejected (range 1 < CALIB_MIN_RANGE_ADC) and turned off:
-# the old profiles must NOT be kept.
+cal3 = Calibration()
+_run_all(TinyRangeAcq(), cal3)
 for f in cal3.flex:
-    assert not f.is_calibrated, f"{f.name} should be turned off: {f}"
-    assert f.to_percent(250) == 0.0 and f.to_percent(400) == 0.0
-print("PASS: Tiny-range sensors rejected and turned off (old profiles discarded)")
+    assert f.is_calibrated, f"{f.name} must be used, never turned off: {f}"
+    assert (f.straight_adc, f.bent_adc) == (310.0, 311.0), f
+    assert f.to_percent(311) == 1.0
+print("PASS: Tiny-range sensors are saved and used")
 
-# ── Test rejection of a range that is large but buried in noise ─────────────
 print()
-print("Testing noise rejection...")
-cal_n = Calibration()
-class NoisyAcq(FakeAcq):
-    # Straight jumps 310/320 while still (jitter 10, average 315); bent is
-    # 335. The 20 ADC range meets the absolute minimum but is less than
-    # 5 x 10 = 50, so the sensor must be rejected as too noisy.
+print("Testing loose-contact readings are ignored (median)...")
+class GlitchAcq(FakeAcq):
+    # Flex1 straight is 310 but drops to 0 on every other packet (loose
+    # contact). The old code averaged that to ~155 and rejected the sensor
+    # as noisy. The median of the non-rail readings is 310.
     _flip = 0
     def tick(self):
-        NoisyAcq._flip ^= 1
-        if self._straight:
-            self._values[0] = 310 + (10 if NoisyAcq._flip else 0)
+        GlitchAcq._flip ^= 1
+        if self._glitch:
+            self._values[0] = 0 if GlitchAcq._flip else 310
         super().tick()
     def set_pose(self, sensor, straight=True):
-        self._straight = straight and sensor == 0
-        if sensor == 0:
-            self._values[0] = 310 if straight else 335
-        else:
-            super().set_pose(sensor, straight=straight)
-acq_n = NoisyAcq(); acq_n._straight = False
-dash_n = FakeDashboard()
-timer_n = FakeTimer(dash_n, acq_n)
-sess_n = CalibrationSession(cal_n, acq_n, dash_n)
-acq_n.last_processed = {"flex": [320, 310, 315, 300], "pressure": 0, "timestamp_ms": 0}
-sess_n.start()
-for sensor in range(4):
-    acq_n.set_pose(sensor, straight=True)
-    sess_n.handle_command("")
-    while sess_n.state == CalibrationSession.COLLECT_STRAIGHT:
-        timer_n.run_pending(1)
-    acq_n.set_pose(sensor, straight=False)
-    sess_n.handle_command("")
-    while sess_n.state == CalibrationSession.COLLECT_BENT:
-        timer_n.run_pending(1)
-sess_n.handle_command("")
-assert not cal_n.flex[0].is_calibrated, "Noisy Flex1 must be turned off"
-assert all(f.is_calibrated for f in cal_n.flex[1:]), "Steady sensors must pass"
-print("PASS: Sensor whose range is buried in noise is turned off")
+        self._glitch = straight and sensor == 0
+        super().set_pose(sensor, straight=straight)
+acq_g = GlitchAcq(); acq_g._glitch = False
+cal_g = Calibration()
+_run_all(acq_g, cal_g)
+assert cal_g.flex[0].is_calibrated
+assert (cal_g.flex[0].straight_adc, cal_g.flex[0].bent_adc) == (310.0, 380.0), cal_g.flex[0]
+print("PASS: Dropouts to 0 are ignored, Flex1 calibrates to 310 -> 380")
+
+print()
+print("Testing a pose that is ALL rail asks again...")
+class RailAcq(FakeAcq):
+    def tick(self):
+        self._values[0] = 2   # Flex1 loose the whole time
+        super().tick()
+dash_r = FakeDashboard(); acq_r = RailAcq()
+timer_r = FakeTimer(dash_r, acq_r)
+sess_r = CalibrationSession(Calibration(), acq_r, dash_r)
+acq_r.last_processed = {"flex": [320, 310, 315, 300], "pressure": 0, "timestamp_ms": 0}
+sess_r.start()
+sess_r.handle_command("")
+while sess_r.state == CalibrationSession.COLLECT_STRAIGHT:
+    timer_r.run_pending(1)
+assert sess_r.state == CalibrationSession.PROMPT_STRAIGHT, sess_r.state
+assert acq_r.calib_sink is None
+print("PASS: All-rail pose re-prompts instead of saving 0")
 
 # ── Test save/load round trip with new calibration ───────────────────────────
 print()

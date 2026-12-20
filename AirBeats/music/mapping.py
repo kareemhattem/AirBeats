@@ -217,6 +217,10 @@ class MusicalMapping:
             self._tilt_zone = zone
             self.set_scale(config.TILT_SCALES[zone])
 
+    def restart_guard(self):
+        """Block new notes again for STARTUP_NOTE_GUARD_S (after a reconnect)."""
+        self._packets_seen = 0
+
     def reset(self):
         """Clear all note states (e.g. when switching scales)."""
         self._finger_active   = [False, False, False, False]

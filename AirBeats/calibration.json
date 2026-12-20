@@ -2,26 +2,26 @@
   "flex": [
     {
       "name": "Flex1",
-      "straight_adc": 271.60286225402507,
-      "bent_adc": 261.7979966611018,
+      "straight_adc": 269.0,
+      "bent_adc": 261.0,
       "is_calibrated": true
     },
     {
       "name": "Flex2",
-      "straight_adc": 289.95,
-      "bent_adc": 268.325,
+      "straight_adc": 465.0,
+      "bent_adc": 455.0,
       "is_calibrated": true
     },
     {
       "name": "Flex3",
-      "straight_adc": 360.8966789667897,
-      "bent_adc": 350.4978902953587,
+      "straight_adc": 361.0,
+      "bent_adc": 351.0,
       "is_calibrated": true
     },
     {
       "name": "Flex4",
-      "straight_adc": 322.175,
-      "bent_adc": 278.675,
+      "straight_adc": 377.0,
+      "bent_adc": 370.0,
       "is_calibrated": true
     }
   ],
