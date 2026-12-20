@@ -277,3 +277,71 @@ DASHBOARD_ACCEL_YMIN = -4.0    # g
 DASHBOARD_ACCEL_YMAX =  4.0
 DASHBOARD_GYRO_YMIN  = -300.0  # deg/s
 DASHBOARD_GYRO_YMAX  =  300.0
+
+# -----------------------------------------------------------------------------
+# DAQ link (protocol, rate, packet integrity)
+# -----------------------------------------------------------------------------
+# "csv" = text lines (easy to read in the Serial Monitor)
+# "binary" = 30-byte frames, about 3x smaller (needed above ~100 Hz at 115200)
+SERIAL_PROTOCOL = "csv"
+SAMPLE_RATE_CHOICES = [25, 50, 100, 200]
+
+# Window (seconds) used for the live packet-loss %, jitter and rate readouts.
+LINK_STATS_WINDOW_S = 2.0
+
+# -----------------------------------------------------------------------------
+# Physical units (voltage dividers, see docs/WIRING.md)
+# -----------------------------------------------------------------------------
+# Sensor between VCC and the pin, fixed resistor from the pin to GND:
+#   V = ADC * VCC / 1023          R_sensor = R_fixed * (VCC - V) / V
+ADC_VREF_V          = 5.0
+FLEX_R_FIXED_OHM    = 34_000.0
+PRESSURE_R_FIXED_OHM = 10_000.0
+
+# -----------------------------------------------------------------------------
+# KNN note gate
+# -----------------------------------------------------------------------------
+# A k-nearest-neighbours classifier, trained on your own hand poses, decides
+# whether a bent finger is a real "play" or just a neighbour finger dragged
+# along / a relaxed hand. A note starts only when the threshold says ON AND
+# the KNN agrees with at least KNN_PLAY_PROBABILITY.
+KNN_ENABLED          = True
+KNN_K                = 7
+KNN_PLAY_PROBABILITY = 0.6
+KNN_TRAINING_FILE    = os.path.join(os.path.dirname(__file__), "knn_training.npz")
+
+# -----------------------------------------------------------------------------
+# Settings profiles (written by the GUI Settings window)
+# -----------------------------------------------------------------------------
+PROFILE_DIR = os.path.join(os.path.dirname(__file__), "profiles")
+SETTINGS_KEYS = [
+    "SERIAL_PORT", "SAMPLE_RATE_HZ", "SERIAL_PROTOCOL",
+    "EMA_ALPHA", "MA_WINDOW", "BUTTERWORTH_CUTOFF_HZ", "MEDIAN_WINDOW",
+    "NOTE_ON_THRESHOLD", "NOTE_OFF_THRESHOLD", "NOTE_DEBOUNCE_PACKETS",
+    "GESTURE_OPEN_THRESHOLD", "GESTURE_CLOSE_THRESHOLD", "GESTURE_DEBOUNCE_MS",
+    "FLEX_DEADBAND_ADC", "MIN_VELOCITY", "DEFAULT_VOLUME", "PITCH_BEND_RANGE_DEG",
+    "KNN_ENABLED", "KNN_K", "KNN_PLAY_PROBABILITY",
+    "FLEX_R_FIXED_OHM", "PRESSURE_R_FIXED_OHM",
+]
+
+
+def _load_active_profile():
+    """Override the values above with the active GUI profile, if any."""
+    import json
+    marker = os.path.join(PROFILE_DIR, "_active.txt")
+    try:
+        with open(marker, encoding="utf-8") as f:
+            name = f.read().strip()
+        with open(os.path.join(PROFILE_DIR, name + ".json"), encoding="utf-8") as f:
+            values = json.load(f)
+    except (OSError, ValueError):
+        return None
+    g = globals()
+    for k, v in values.items():
+        if k in SETTINGS_KEYS:
+            g[k] = v
+    g["SAMPLE_INTERVAL_MS"] = 1000 / g["SAMPLE_RATE_HZ"]
+    return name
+
+
+ACTIVE_PROFILE = _load_active_profile()

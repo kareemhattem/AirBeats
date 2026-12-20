@@ -147,6 +147,12 @@ class MusicalMapping:
         # Performance mode
         self._mode = "PLAY"
 
+        # Optional KNN note gate (gesture_recognition/note_knn.py). When set
+        # and trained, a note starts only if the KNN agrees the finger is
+        # really being played. knn_probs holds the last P(play) per finger.
+        self.note_gate = None
+        self.knn_probs = None
+
         # Scale cycle index for keyboard cycling
         self._scale_index = _SCALE_CYCLE.index(self._scale_name) \
             if self._scale_name in _SCALE_CYCLE else 0
@@ -278,13 +284,20 @@ class MusicalMapping:
         in_guard = self._packets_seen <= self._guard_packets
         need = max(1, config.NOTE_DEBOUNCE_PACKETS)
 
+        gate = self.note_gate
+        probs = None
+        if gate is not None and config.KNN_ENABLED and gate.trained:
+            probs = gate.predict_proba(list(flex_pct)[:4])
+        self.knn_probs = probs
+
         if self._mode != "MUTE":
             for i in range(4):
                 bend = flex_pct[i] if i < len(flex_pct) else 0.0
+                knn_ok = probs is None or probs[i] >= config.KNN_PLAY_PROBABILITY
 
                 if not self._finger_active[i]:
                     self._off_count[i] = 0
-                    if bend >= config.NOTE_ON_THRESHOLD and not in_guard:
+                    if bend >= config.NOTE_ON_THRESHOLD and not in_guard and knn_ok:
                         self._on_count[i] += 1
                     else:
                         self._on_count[i] = 0
@@ -364,6 +377,8 @@ class MusicalMapping:
             "mode":           self._mode,
             "scale":          self._scale_name,
             "root_midi":      self._root_note,
+            "held_notes":     [n for n in self._finger_note if n is not None],
+            "knn_probs":      None if probs is None else [float(p) for p in probs],
         }
 
     # -------------------------------------------------------------------------

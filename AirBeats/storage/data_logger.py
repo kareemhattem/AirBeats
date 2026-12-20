@@ -42,6 +42,10 @@ _PROCESSED_COLUMNS = [
     "musical_mode", "musical_scale", "musical_octave_shift",
     "musical_pitch_bend", "musical_modulation",
     "musical_active_notes",
+    # DAQ link + note gate (appended so older columns keep their position)
+    "seq", "timestamp_us", "host_time_s",
+    "musical_released_notes",
+    "knn_p1", "knn_p2", "knn_p3", "knn_p4",
 ]
 
 ALL_CSV_COLUMNS = _RAW_COLUMNS + _PROCESSED_COLUMNS
@@ -233,6 +237,17 @@ class DataLogger:
             ms.get("modulation", ""),
             active_str,
         ]
+
+        # --- DAQ link + note gate ---
+        released = ms.get("released_notes", [])
+        probs = ms.get("knn_probs") or ["", "", "", ""]
+        row += [
+            "" if packet.get("seq") is None else packet["seq"],
+            packet.get("timestamp_us", ""),
+            packet.get("host_time", ""),
+            ";".join(f"{n['finger']}:{n['midi_note']}" for n in released
+                     if n.get("midi_note") is not None),
+        ] + list(probs)
 
         self._writer.writerow(row)
         self.rows_written += 1

@@ -10,11 +10,20 @@
 #   - Return None for malformed or incomplete packets instead of crashing
 #   - Report connection errors without killing the application
 #
-# Expected packet format (12 comma-separated fields + newline):
-#   timestamp_ms,pressure,flex1,flex2,flex3,flex4,ax,ay,az,gx,gy,gz
+# Packet formats (see Arduino/AirBeats_DAQ/AirBeats_DAQ.ino):
+#   CSV v2  (14 fields): seq,t_us,pressure,flex1..4,ax,ay,az,gx,gy,gz,crc
+#   Binary  (30 bytes) : 0xAA, seq, t_us, 5 x ADC, 6 x IMU, CRC-8
+#   Legacy  (12 fields): timestamp_ms,pressure,flex1..4,ax,ay,az,gx,gy,gz
+#                        (old firmware: no sequence number, no CRC)
+#
+# Commands to the Arduino: set_rate(hz) -> "RATE hz", set_protocol() ->
+# "MODE CSV" / "MODE BIN". Both are sent again after every (re)connect,
+# because opening the port resets the board.
 #
 # Returned dictionary:
 #   {
+#       "seq"           : int or None,
+#       "timestamp_us"  : int (board micros(); legacy: ms * 1000),
 #       "timestamp_ms"  : int,
 #       "pressure"      : int,
 #       "flex"          : [int, int, int, int],
@@ -22,6 +31,9 @@
 #       "gyroscope"     : [float, float, float],
 #   }
 # =============================================================================
+
+import struct
+import time
 
 import serial
 import serial.tools.list_ports
@@ -31,9 +43,30 @@ import serial.tools.list_ports
 # the parent package on sys.path. main.py handles that by running from the
 # AirBeats/ directory, which makes "import config" work everywhere.
 import config
+from acquisition.link_stats import LinkStats
 
-# Total number of fields we expect in every valid packet
-_EXPECTED_FIELDS = 12
+# Field counts of the two text formats
+_EXPECTED_FIELDS = 12          # legacy firmware
+_CSV_V2_FIELDS   = 14          # seq + t_us + 11 values + crc
+
+FRAME_START = 0xAA
+FRAME_LEN   = 30
+_FRAME_FMT  = "<HI5H6h"        # seq, t_us, 5 ADC, 6 IMU  (28 bytes)
+
+
+def crc8(data: bytes) -> int:
+    """CRC-8, polynomial 0x07, init 0 (same as the firmware)."""
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def list_ports() -> list:
+    """[(device, description), ...] of the serial ports on this PC."""
+    return [(p.device, p.description) for p in serial.tools.list_ports.comports()]
 
 
 class SerialReader:
@@ -49,7 +82,8 @@ class SerialReader:
                 # use packet
     """
 
-    def __init__(self, port: str = None, baud: int = None):
+    def __init__(self, port: str = None, baud: int = None,
+                 rate_hz: int = None, protocol: str = None):
         """
         Parameters
         ----------
@@ -60,12 +94,16 @@ class SerialReader:
         """
         self.port    = port or config.SERIAL_PORT
         self.baud    = baud or config.SERIAL_BAUD
+        self.rate_hz  = int(rate_hz or config.SAMPLE_RATE_HZ)
+        self.protocol = protocol or config.SERIAL_PROTOCOL   # "csv" / "binary"
+        self.stats    = LinkStats(config.LINK_STATS_WINDOW_S)
+        self.bytes_received = 0
+        self.legacy_firmware = False   # True once a 12-field line is seen
+        self._buf = bytearray()
         self._serial = None          # serial.Serial instance, set in connect()
         self._connected = False
 
-        # Counters for diagnostics
         self.packets_received  = 0
-        self.packets_malformed = 0
 
     # -------------------------------------------------------------------------
     # Connection management
@@ -101,8 +139,13 @@ class SerialReader:
             # Drop anything still buffered from before READY (partial lines,
             # boot noise) so the first packet we parse is a whole, fresh one.
             self._serial.reset_input_buffer()
+            self._buf.clear()
 
             self._connected = True
+            self.stats.reset()
+            # The board starts at 50 Hz CSV after every reset: tell it ours.
+            self.send_command("MODE BIN" if self.protocol == "binary" else "MODE CSV")
+            self.send_command(f"RATE {self.rate_hz}")
             return True
 
         except (serial.SerialException, OSError) as e:
@@ -116,6 +159,34 @@ class SerialReader:
             self._serial.close()
             self._connected = False
             print("[SerialReader] Disconnected.")
+
+    def send_command(self, cmd: str) -> bool:
+        """Send one text command line to the Arduino (two-way link)."""
+        if self._serial is None or not self._serial.is_open:
+            return False
+        try:
+            self._serial.write((cmd.strip() + "\n").encode("ascii"))
+            print(f"[SerialReader] -> {cmd}")
+            return True
+        except (serial.SerialException, OSError) as e:
+            print(f"[SerialReader] Could not send '{cmd}': {e}")
+            return False
+
+    def set_rate(self, hz: int):
+        self.rate_hz = int(hz)
+        self.send_command(f"RATE {self.rate_hz}")
+        self.stats.reset()
+
+    def set_protocol(self, protocol: str):
+        self.protocol = protocol
+        self._buf.clear()
+        self.send_command("MODE BIN" if protocol == "binary" else "MODE CSV")
+        self.stats.reset()
+
+    @property
+    def packets_malformed(self) -> int:
+        """Corrupted packets (CRC / format errors). Kept for old callers."""
+        return self.stats.corrupted_total
 
     @property
     def is_connected(self) -> bool:
@@ -137,33 +208,93 @@ class SerialReader:
             return None
 
         try:
+            if self.protocol == "binary":
+                return self._read_binary()
             raw_line = self._serial.readline()
         except (serial.SerialException, OSError) as e:
-            # USB cable pulled, or the board reset/browned out (for example a
-            # short on the 5V rail while rewiring). The acquisition thread
-            # sees is_connected == False and reconnects.
+            # USB cable pulled, or the board reset/browned out. The
+            # acquisition thread sees is_connected == False and reconnects.
             print(f"[SerialReader] Serial read error: {e}")
             self._connected = False
             return None
 
         if not raw_line:
-            # Timeout — no data arrived within SERIAL_TIMEOUT_S
-            return None
+            return None          # timeout, no data within SERIAL_TIMEOUT_S
+        self.bytes_received += len(raw_line)
 
-        # Decode bytes to string and strip whitespace / CRLF
-        try:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-        except Exception:
-            self.packets_malformed += 1
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if self._is_text_message(line):
             return None
-
-        # Skip non-data lines (READY, ERROR messages, blank lines)
-        if not line or line.startswith("READY") or line.startswith("ERROR"):
-            if line.startswith("ERROR"):
-                print(f"[SerialReader] Arduino reported: {line}")
-            return None
-
         return self._parse_line(line)
+
+    def _is_text_message(self, line: str) -> bool:
+        """READY / OK / ERROR / blank lines are messages, not data."""
+        if not line or line.startswith(("READY", "OK", "ERROR")):
+            if line.startswith(("ERROR", "OK")):
+                print(f"[SerialReader] Arduino reported: {line}")
+            return True
+        return False
+
+    def _read_binary(self) -> dict | None:
+        """Pull bytes until one valid 30-byte frame is found (or timeout)."""
+        buf = self._buf
+        while True:
+            # Text line in front of the next frame (OK / ERROR messages)?
+            if buf and buf[0] != FRAME_START:
+                start = buf.find(bytes([FRAME_START]))
+                nl = buf.find(b"\n")
+                if nl != -1 and (start == -1 or nl < start):
+                    self._is_text_message(buf[:nl].decode("ascii", "replace").strip())
+                    del buf[:nl + 1]
+                    continue
+                if start == -1:
+                    if len(buf) > 256:      # garbage with no frame start
+                        buf.clear()
+                else:
+                    del buf[:start]
+                    continue
+            elif len(buf) >= FRAME_LEN:
+                frame = bytes(buf[:FRAME_LEN])
+                if crc8(frame[1:29]) == frame[29]:
+                    del buf[:FRAME_LEN]
+                    packet = self._decode_frame(frame)
+                    if packet is not None:
+                        return packet
+                    continue
+                self.stats.on_corrupt()
+                del buf[:1]                 # resync on the next 0xAA
+                continue
+
+            chunk = self._serial.read(max(1, min(self._serial.in_waiting, 4096)))
+            if not chunk:
+                return None                 # timeout
+            self.bytes_received += len(chunk)
+            buf.extend(chunk)
+
+    def _decode_frame(self, frame: bytes) -> dict | None:
+        seq, t_us, p, f1, f2, f3, f4, ax, ay, az, gx, gy, gz = \
+            struct.unpack(_FRAME_FMT, frame[1:29])
+        if max(p, f1, f2, f3, f4) > config.ADC_MAX:
+            self.stats.on_corrupt()
+            return None
+        return self._finish(seq, t_us, p, [f1, f2, f3, f4],
+                            [ax / 1000.0, ay / 1000.0, az / 1000.0],
+                            [gx / 10.0, gy / 10.0, gz / 10.0])
+
+    def _finish(self, seq, t_us, pressure, flex, accel, gyro) -> dict:
+        host = time.perf_counter()
+        self.stats.on_packet(seq, t_us, host)
+        self.packets_received += 1
+        return {
+            "seq"          : seq,
+            "timestamp_us" : t_us,
+            "timestamp_ms" : t_us // 1000,
+            "host_time"    : host,
+            "pressure"     : pressure,
+            "flex"         : flex,
+            "accelerometer": accel,
+            "gyroscope"    : gyro,
+        }
 
     # -------------------------------------------------------------------------
     # Parsing
@@ -171,71 +302,49 @@ class SerialReader:
 
     def _parse_line(self, line: str) -> dict | None:
         """
-        Parse a single CSV line into a packet dictionary.
+        Parse one CSV line (v2 with seq + CRC, or legacy 12 fields).
+        Returns the packet dict, or None (counted as corrupted).
 
-        Returns the dict on success, None if the line is malformed.
-
-        Diagnostic note on 18-field packets:
-          An 18-field line contains exactly 12 + 6 fields, which is the
-          signature of two packets being joined at a \r\n boundary in the
-          serial receive buffer. This happens when the acquisition loop is
-          blocked (e.g. by a GUI redraw) long enough for multiple packets to
-          accumulate, and the OS serial driver merges them before readline()
-          drains them. The fix is architectural: keep the acquisition loop
-          free of blocking GUI calls. The parser correctly rejects these
-          lines as malformed and counts them for diagnosis.
+        An 18-field legacy line is two packets glued at a \r\n boundary; the
+        CRC of the v2 format catches that and any other damaged line.
         """
         parts = line.split(',')
-
-        # Validate field count before touching any values
-        if len(parts) != _EXPECTED_FIELDS:
-            self.packets_malformed += 1
-            # Print the first 10 occurrences in full, then every 100th,
-            # so the terminal is not flooded but the problem remains visible.
-            if self.packets_malformed <= 10 or self.packets_malformed % 100 == 0:
-                # Show a truncated version of the raw line so the field-
-                # doubling pattern is visible for diagnosis.
-                preview = line if len(line) <= 120 else line[:117] + "..."
-                print(
-                    f"[SerialReader] Malformed packet #{self.packets_malformed} "
-                    f"({len(parts)} fields, expected {_EXPECTED_FIELDS}): "
-                    f"'{preview}'"
-                )
-            return None
-
         try:
-            packet = {
-                "timestamp_ms" : int(parts[0]),
-                "pressure"     : int(parts[1]),
-                "flex"         : [int(parts[2]),
-                                   int(parts[3]),
-                                   int(parts[4]),
-                                   int(parts[5])],
-                "accelerometer": [float(parts[6]),
-                                   float(parts[7]),
-                                   float(parts[8])],
-                "gyroscope"    : [float(parts[9]),
-                                   float(parts[10]),
-                                   float(parts[11])],
-            }
+            if len(parts) == _CSV_V2_FIELDS:
+                body, crc = line.rsplit(',', 1)
+                if crc8(body.encode("ascii", "replace")) != int(crc):
+                    return self._corrupt(line, "CRC mismatch")
+                seq, t_us = int(parts[0]), int(parts[1])
+                values = parts[2:13]
+            elif len(parts) == _EXPECTED_FIELDS:
+                if not self.legacy_firmware:
+                    self.legacy_firmware = True
+                    print("[SerialReader] Old firmware (no sequence number / "
+                          "CRC). Upload the new AirBeats_DAQ.ino for loss, "
+                          "CRC and rate control.")
+                seq, t_us = None, int(parts[0]) * 1000
+                values = parts[1:12]
+            else:
+                return self._corrupt(line, f"{len(parts)} fields")
+
+            adc = [int(v) for v in values[0:5]]
+            imu = [float(v) for v in values[5:11]]
         except ValueError as e:
-            self.packets_malformed += 1
-            if self.packets_malformed <= 5 or self.packets_malformed % 100 == 0:
-                print(f"[SerialReader] Parse error on '{line}': {e}")
-            return None
+            return self._corrupt(line, str(e))
 
-        # A real 10-bit reading is always 0-1023. Anything else is a corrupted
-        # line (e.g. two packets glued together in a way that still splits
-        # into 12 fields) and would be read as a huge bend or press.
-        adc_values = [packet["pressure"]] + packet["flex"]
-        if any(v < config.ADC_MIN or v > config.ADC_MAX for v in adc_values):
-            self.packets_malformed += 1
-            if self.packets_malformed <= 5 or self.packets_malformed % 100 == 0:
-                print(f"[SerialReader] Out-of-range ADC value in '{line}'")
-            return None
+        # A real 10-bit reading is always 0-1023.
+        if any(v < config.ADC_MIN or v > config.ADC_MAX for v in adc):
+            return self._corrupt(line, "ADC out of range")
 
-        self.packets_received += 1
-        return packet
+        return self._finish(seq, t_us, adc[0], adc[1:5], imu[0:3], imu[3:6])
+
+    def _corrupt(self, line: str, why: str):
+        self.stats.on_corrupt()
+        n = self.stats.corrupted_total
+        if n <= 10 or n % 100 == 0:
+            preview = line if len(line) <= 120 else line[:117] + "..."
+            print(f"[SerialReader] Corrupted packet #{n} ({why}): '{preview}'")
+        return None
 
     # -------------------------------------------------------------------------
     # Internal helpers

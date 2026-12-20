@@ -63,6 +63,8 @@ import collections
 import numpy as np
 from scipy import signal
 
+from processing.units import analog_units
+
 
 # =============================================================================
 # Moving Average Filter
@@ -395,12 +397,13 @@ class SignalProcessor:
 
     def __init__(self, calibration):
         self._cal = calibration
-        self._flex_bank    = None   # FilterBank for 4 flex channels
-        self._pressure_f   = None   # Single filter for pressure
-        self._accel_bank   = None   # FilterBank for 3 accel channels
-        self._gyro_bank    = None   # FilterBank for 3 gyro channels
+        # (flex bank, pressure filter, accel bank, gyro bank, name) or None.
+        # Swapped as ONE object, so the GUI thread can change the filter while
+        # the acquisition thread is in the middle of process().
+        self._banks        = None
         self._filter_name  = "None"
         self._filter_params= {}
+        self._filter_class = None
 
     def set_filter(self, filter_class, **kwargs):
         """
@@ -418,24 +421,21 @@ class SignalProcessor:
             proc.set_filter(MovingAverageFilter, window=7)
             proc.set_filter(None)  # disable filtering
         """
+        self._filter_class = filter_class
         if filter_class is None:
-            self._flex_bank    = None
-            self._pressure_f   = None
-            self._accel_bank   = None
-            self._gyro_bank    = None
+            self._banks        = None
             self._filter_name  = "None"
             self._filter_params= {}
             return
 
-        self._flex_bank    = FilterBank(4, filter_class, **kwargs)
-        self._pressure_f   = filter_class(**kwargs)
-        self._accel_bank   = FilterBank(3, filter_class, **kwargs)
-        self._gyro_bank    = FilterBank(3, filter_class, **kwargs)
-
-        # Retrieve name and params from a temporary instance
         tmp = filter_class(**kwargs)
         self._filter_name   = tmp.name
         self._filter_params = tmp.parameters
+        self._banks = (FilterBank(4, filter_class, **kwargs),
+                       filter_class(**kwargs),
+                       FilterBank(3, filter_class, **kwargs),
+                       FilterBank(3, filter_class, **kwargs),
+                       tmp.name)
 
         print(f"[SignalProcessor] Filter set: {self._filter_name} "
               f"params={self._filter_params}")
@@ -455,20 +455,43 @@ class SignalProcessor:
         # Step 1: Calibration
         cal_packet = self._cal.apply(raw_packet)
 
+        # Physical units: volts and sensor ohms for pressure + flex1..4
+        volts, ohms = analog_units(raw_packet["pressure"], raw_packet["flex"])
+        cal_packet["analog_volts"] = volts
+        cal_packet["analog_ohms"]  = ohms
+
         # Step 2: Filtering (only if a filter has been set)
-        if self._flex_bank is not None:
-            cal_packet["flex_filtered"] = self._flex_bank.update(
-                cal_packet["flex_pct"]
-            )
-            cal_packet["pressure_filtered"] = self._pressure_f.update(
-                cal_packet["pressure_pct"]
-            )
-            cal_packet["accel_filtered"] = self._accel_bank.update(
-                cal_packet["accel_cal"]
-            )
-            cal_packet["gyro_filtered"] = self._gyro_bank.update(
-                cal_packet["gyro_cal"]
-            )
-            cal_packet["filter_name"] = self._filter_name
+        banks = self._banks
+        if banks is not None:
+            flex_b, press_f, accel_b, gyro_b, name = banks
+            cal_packet["flex_filtered"]     = flex_b.update(cal_packet["flex_pct"])
+            cal_packet["pressure_filtered"] = press_f.update(cal_packet["pressure_pct"])
+            cal_packet["accel_filtered"]    = accel_b.update(cal_packet["accel_cal"])
+            cal_packet["gyro_filtered"]     = gyro_b.update(cal_packet["gyro_cal"])
+            cal_packet["filter_name"]       = name
 
         return cal_packet
+
+
+# =============================================================================
+# Frequency response (for the Bode plot in the analysis report)
+# =============================================================================
+
+def filter_coefficients(name: str, fs: float, **p):
+    """
+    (b, a) of the linear filters, so scipy.signal.freqz can draw their Bode
+    plot. The median filter is non-linear and has no frequency response.
+      EMA          : y[n] = a x[n] + (1-a) y[n-1]  ->  b=[a], a=[1, a-1]
+      Moving avg   : b = ones(N)/N, a = [1]
+      Butterworth  : scipy.signal.butter
+    """
+    if name == "ema":
+        alpha = p.get("alpha", 0.3)
+        return np.array([alpha]), np.array([1.0, alpha - 1.0])
+    if name == "moving_average":
+        n = int(p.get("window", 5))
+        return np.ones(n) / n, np.array([1.0])
+    if name == "butterworth":
+        wn = min(0.9999, p.get("cutoff_hz", 10.0) / (fs / 2.0))
+        return signal.butter(int(p.get("order", 2)), wn, btype="low")
+    raise ValueError(f"{name} has no linear frequency response")

@@ -7,11 +7,38 @@
 //   - Flex sensors 1-4    (A1-A4)
 //   - IMU 6-axis          (I2C, address 0x68, AlashMPU library)
 //
-// Serial packet format (one line per sample):
-//   timestamp_ms,pressure,flex1,flex2,flex3,flex4,ax,ay,az,gx,gy,gz
+// Sampling is driven by a HARDWARE TIMER INTERRUPT (Timer1, CTC mode). The ISR
+// fires exactly every 1/rate seconds (crystal accurate), stamps the time and
+// raises a flag; loop() then reads the sensors. Unlike "if millis() - last >=
+// 20", the sample instants never drift and do not depend on how long the
+// previous loop took. The ISR also counts ticks: that count is the packet
+// SEQUENCE NUMBER, so a sample that could not be sent in time shows up on the
+// PC as a gap in the sequence (a lost packet), never silently.
 //
-// Baud rate  : 115200
-// Sample rate: 50 Hz (20 ms interval)
+// Two packet formats (the PC chooses with a command):
+//
+//  CSV text (default), one line per sample, 14 fields:
+//    seq,t_us,pressure,flex1,flex2,flex3,flex4,ax,ay,az,gx,gy,gz,crc
+//    crc = CRC-8 (poly 0x07) of every character before ",crc", in decimal.
+//
+//  Binary, 30 bytes per sample (little-endian):
+//    [0]      0xAA start byte
+//    [1..2]   seq       uint16
+//    [3..6]   t_us      uint32  (micros() at the timer tick)
+//    [7..16]  pressure, flex1..flex4   5 x uint16 (raw ADC 0-1023)
+//    [17..22] ax, ay, az               3 x int16  (milli-g)
+//    [23..28] gx, gy, gz               3 x int16  (0.1 deg/s)
+//    [29]     CRC-8 of bytes 1..28
+//
+// Commands from the PC (text line ending in \n), answered with "OK ...":
+//    RATE <hz>   sample rate, 10-500 Hz (default 50)
+//    MODE CSV    text packets
+//    MODE BIN    binary packets
+//
+// Text lines (READY, OK ..., ERROR:...) may appear in either mode.
+// Timer1 is taken over for the sample clock: do not use analogWrite on
+// pins 11/12 or tone() in this sketch.
+// Baud rate: 115200
 // =============================================================================
 
 #include <Wire.h>
@@ -26,44 +53,88 @@ static const int PIN_FLEX2    = A2;
 static const int PIN_FLEX3    = A3;
 static const int PIN_FLEX4    = A4;
 
-// -----------------------------------------------------------------------------
-// Timing configuration
-// -----------------------------------------------------------------------------
-static const unsigned long SAMPLE_INTERVAL_MS = 20;   // 50 Hz
-static const unsigned long SERIAL_BAUD        = 115200;
+static const unsigned long SERIAL_BAUD = 115200;
+static const uint16_t DEFAULT_RATE_HZ  = 50;
 
-// Each analog value is the average of this many readings, taken after one
-// discarded reading (see readAnalog).
-static const int ADC_SAMPLES = 16;
+// One analogRead takes ~112 us. The number of readings averaged per channel
+// is picked from the rate so the 5 channels use at most half of each period
+// (16 at 25-50 Hz, 7 at 100 Hz, 3 at 200 Hz).
+static const int MAX_ADC_SAMPLES = 16;
 
 // I2C timeout. Without it, a loose SDA/SCL wire can freeze Wire forever and
 // the whole data stream stops. 3000 us is far longer than a normal read.
 static const unsigned long I2C_TIMEOUT_US = 3000;
 
-// -----------------------------------------------------------------------------
-// IMU instance
-// -----------------------------------------------------------------------------
+static const uint8_t FRAME_START = 0xAA;
+static const uint8_t FRAME_LEN   = 30;
+
 AlashMPU mpu;
-
-// -----------------------------------------------------------------------------
-// Timing state
-// -----------------------------------------------------------------------------
-unsigned long lastSampleTime = 0;
-
-// False if the IMU did not answer at startup. Analog sensors still stream;
-// the IMU fields are sent as 0.
 bool imuOk = false;
+
+// -----------------------------------------------------------------------------
+// Timer state (written by the ISR)
+// -----------------------------------------------------------------------------
+volatile uint16_t isrSeq     = 0;
+volatile uint32_t isrTimeUs  = 0;
+volatile bool     sampleDue  = false;
+
+uint16_t sampleRateHz = DEFAULT_RATE_HZ;
+int      adcSamples   = MAX_ADC_SAMPLES;
+bool     binaryMode   = false;
+
+char cmdBuf[32];
+uint8_t cmdLen = 0;
+
+// -----------------------------------------------------------------------------
+// Timer1 compare-match interrupt: the sample clock
+// -----------------------------------------------------------------------------
+ISR(TIMER1_COMPA_vect) {
+  isrSeq++;              // counts every tick, sent or not
+  isrTimeUs = micros();
+  sampleDue = true;
+}
+
+// Timer1 in CTC mode, prescaler 64: 16 MHz / 64 = 250 kHz (4 us per count).
+// OCR1A = 250000 / rate - 1   (25 Hz -> 9999, 200 Hz -> 1249)
+void setRate(uint16_t hz) {
+  if (hz < 10)  hz = 10;
+  if (hz > 500) hz = 500;
+  noInterrupts();
+  TCCR1A = 0;
+  TCCR1B = 0;
+  TCNT1  = 0;
+  OCR1A  = (uint16_t)(250000UL / hz - 1);
+  TCCR1B = _BV(WGM12) | _BV(CS11) | _BV(CS10);   // CTC, clk/64
+  TIMSK1 = _BV(OCIE1A);
+  interrupts();
+  sampleRateHz = hz;
+
+  long budgetUs = 500000L / hz;                  // half the period
+  long n = budgetUs / (5L * 112L) - 1;
+  adcSamples = (int)constrain(n, 1L, (long)MAX_ADC_SAMPLES);
+}
+
+// -----------------------------------------------------------------------------
+// CRC-8, polynomial 0x07 (same code in acquisition/serial_reader.py)
+// -----------------------------------------------------------------------------
+uint8_t crc8(const uint8_t *data, size_t len) {
+  uint8_t crc = 0;
+  while (len--) {
+    crc ^= *data++;
+    for (uint8_t i = 0; i < 8; i++) {
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+    }
+  }
+  return crc;
+}
 
 // -----------------------------------------------------------------------------
 // Setup
 // -----------------------------------------------------------------------------
 void setup() {
   Serial.begin(SERIAL_BAUD);
-
-  // Allow serial monitor to connect before we send anything
   delay(500);
 
-  // Initialise I2C bus and IMU
   Wire.begin();
   setI2cTimeout();
 
@@ -71,119 +142,146 @@ void setup() {
   setI2cTimeout();   // again, in case the library re-ran Wire.begin()
 
   if (imuOk) {
-    // Calibrate the IMU offsets. Keep the glove completely still during setup.
-    // The AlashMPU calibrate() function averages several readings to estimate
-    // gyroscope bias and accelerometer offset.
+    // Keep the glove completely still during setup.
     mpu.calibrate();
   } else {
-    // Do NOT halt: the flex and pressure sensors still work without the IMU,
-    // so keep streaming them and send 0 for the IMU fields. Check the IMU's
-    // SDA (pin 20), SCL (pin 21), VCC and GND wires.
+    // Do NOT halt: the flex and pressure sensors still work without the IMU.
+    // Check SDA (pin 20), SCL (pin 21), VCC and GND.
     Serial.println("ERROR:IMU_INIT_FAILED");
   }
 
-  // Tell the Python serial reader that the firmware is running and ready.
   Serial.println("READY");
+  setRate(DEFAULT_RATE_HZ);
 }
 
 // -----------------------------------------------------------------------------
-// Main loop
-// Non-blocking: checks elapsed time instead of calling delay().
-// delay() would stall the CPU and prevent anything else from running.
+// Main loop: handle PC commands, take a sample whenever the timer says so
 // -----------------------------------------------------------------------------
 void loop() {
-  unsigned long now = millis();
+  handleCommands();
 
-  if (now - lastSampleTime >= SAMPLE_INTERVAL_MS) {
-    lastSampleTime = now;
-    sendPacket(now);
+  if (sampleDue) {
+    noInterrupts();
+    uint16_t seq = isrSeq;
+    uint32_t t   = isrTimeUs;
+    sampleDue    = false;
+    interrupts();
+    sendPacket(seq, t);
   }
 }
 
-// -----------------------------------------------------------------------------
-// setI2cTimeout
-// If an I2C transfer stalls (loose wire, noise on long glove wires), give up
-// after I2C_TIMEOUT_US and reset the bus instead of freezing the board.
-// Needs Arduino AVR core 1.8.3 or newer (Boards Manager). Not wrapped in
-// #if WIRE_HAS_TIMEOUT on purpose: core 1.8.8 has the function but does not
-// define that macro, so the guard would silently skip the timeout.
-// -----------------------------------------------------------------------------
 void setI2cTimeout() {
   Wire.setWireTimeout(I2C_TIMEOUT_US, true);
 }
 
 // -----------------------------------------------------------------------------
-// readAnalog
-// The ADC has one sampling capacitor shared by all pins. With 34 kOhm flex
-// dividers (the ATmega2560 datasheet asks for 10 kOhm or less), the first
-// reading after switching pins can still hold some of the previous pin's
-// voltage. Discard it, then average ADC_SAMPLES readings to lower the noise.
-// The 0.1 uF capacitor on each pin does most of this work; this covers a
-// missing or badly placed capacitor. Cost: ~1.9 ms per pin, ~9.5 ms per packet
-// (of the 20 ms between packets). 16 readings halve the noise vs 4, which
-// matters when a finger only moves the reading by 15-30 counts.
+// Commands
 // -----------------------------------------------------------------------------
-int readAnalog(int pin) {
-  analogRead(pin);                 // discard: lets the sampling cap settle
-  long sum = 0;
-  for (int i = 0; i < ADC_SAMPLES; i++) {
-    sum += analogRead(pin);
+void handleCommands() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (cmdLen > 0) {
+        cmdBuf[cmdLen] = '\0';
+        runCommand(cmdBuf);
+        cmdLen = 0;
+      }
+    } else if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = c;
+    }
   }
-  return (int)((sum + ADC_SAMPLES / 2) / ADC_SAMPLES);
+}
+
+void runCommand(const char *cmd) {
+  if (strncmp(cmd, "RATE ", 5) == 0) {
+    setRate((uint16_t)atoi(cmd + 5));
+    Serial.print("OK RATE ");
+    Serial.println(sampleRateHz);
+  } else if (strcmp(cmd, "MODE BIN") == 0) {
+    binaryMode = true;
+    Serial.println("OK MODE BIN");
+  } else if (strcmp(cmd, "MODE CSV") == 0) {
+    binaryMode = false;
+    Serial.println("OK MODE CSV");
+  } else {
+    Serial.print("ERROR:UNKNOWN_COMMAND ");
+    Serial.println(cmd);
+  }
 }
 
 // -----------------------------------------------------------------------------
-// sendPacket
-// Reads all sensors and transmits one CSV line to the serial port.
-//
-// Packet format:
-//   timestamp_ms,pressure,flex1,flex2,flex3,flex4,ax,ay,az,gx,gy,gz
-//
-// Analog values are raw 10-bit ADC integers (0-1023).
-// Accelerometer values are in g (gravitational units).
-// Gyroscope values are in degrees per second.
-// println() appends \r\n which the Python parser uses as the packet terminator.
+// readAnalog
+// The ADC has one sampling capacitor shared by all pins. With 34 kOhm flex
+// dividers the first reading after switching pins can still hold some of the
+// previous pin's voltage. Discard it, then average adcSamples readings.
 // -----------------------------------------------------------------------------
-void sendPacket(unsigned long timestamp_ms) {
+int readAnalog(int pin) {
+  analogRead(pin);
+  long sum = 0;
+  for (int i = 0; i < adcSamples; i++) {
+    sum += analogRead(pin);
+  }
+  return (int)((sum + adcSamples / 2) / adcSamples);
+}
 
-  // Analog reads (10-bit ADC, 0-1023)
-  int pressure = readAnalog(PIN_PRESSURE);
-  int flex1    = readAnalog(PIN_FLEX1);
-  int flex2    = readAnalog(PIN_FLEX2);
-  int flex3    = readAnalog(PIN_FLEX3);
-  int flex4    = readAnalog(PIN_FLEX4);
+static void put16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+static void put32(uint8_t *p, uint32_t v) {
+  p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = v >> 24;
+}
+static int16_t scale16(float v, float k) {
+  float s = v * k;
+  if (s > 32767.0f)  s = 32767.0f;
+  if (s < -32768.0f) s = -32768.0f;
+  return (int16_t)(s >= 0 ? s + 0.5f : s - 0.5f);
+}
 
-  // IMU reads via AlashMPU
-  // accelX/Y/Z : gravitational units (g)
-  // gyroX/Y/Z  : degrees per second (deg/s)
-  float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
+// -----------------------------------------------------------------------------
+// sendPacket: read all sensors and send one packet (CSV or binary)
+// -----------------------------------------------------------------------------
+void sendPacket(uint16_t seq, uint32_t tUs) {
+  int adc[5];
+  adc[0] = readAnalog(PIN_PRESSURE);
+  adc[1] = readAnalog(PIN_FLEX1);
+  adc[2] = readAnalog(PIN_FLEX2);
+  adc[3] = readAnalog(PIN_FLEX3);
+  adc[4] = readAnalog(PIN_FLEX4);
+
+  float imu[6] = {0, 0, 0, 0, 0, 0};
   if (imuOk) {
-    ax = mpu.accelX();
-    ay = mpu.accelY();
-    az = mpu.accelZ();
-    gx = mpu.gyroX();
-    gy = mpu.gyroY();
-    gz = mpu.gyroZ();
+    imu[0] = mpu.accelX();  imu[1] = mpu.accelY();  imu[2] = mpu.accelZ();
+    imu[3] = mpu.gyroX();   imu[4] = mpu.gyroY();   imu[5] = mpu.gyroZ();
   }
 
-  // Report a stalled I2C read on its own line (Python prints ERROR lines and
-  // skips them), so a flaky IMU wire shows up instead of silently freezing.
   if (Wire.getWireTimeoutFlag()) {
     Wire.clearWireTimeoutFlag();
     Serial.println("ERROR:IMU_I2C_TIMEOUT");
   }
 
-  // Transmit packet as comma-separated values, terminated by newline
-  Serial.print(timestamp_ms);  Serial.print(',');
-  Serial.print(pressure);       Serial.print(',');
-  Serial.print(flex1);          Serial.print(',');
-  Serial.print(flex2);          Serial.print(',');
-  Serial.print(flex3);          Serial.print(',');
-  Serial.print(flex4);          Serial.print(',');
-  Serial.print(ax, 4);          Serial.print(',');
-  Serial.print(ay, 4);          Serial.print(',');
-  Serial.print(az, 4);          Serial.print(',');
-  Serial.print(gx, 4);          Serial.print(',');
-  Serial.print(gy, 4);          Serial.print(',');
-  Serial.println(gz, 4);        // println adds \r\n — packet terminator
+  if (binaryMode) {
+    uint8_t f[FRAME_LEN];
+    f[0] = FRAME_START;
+    put16(f + 1, seq);
+    put32(f + 3, tUs);
+    for (int i = 0; i < 5; i++) put16(f + 7 + 2 * i, (uint16_t)adc[i]);
+    for (int i = 0; i < 3; i++) put16(f + 17 + 2 * i, (uint16_t)scale16(imu[i], 1000.0f));
+    for (int i = 0; i < 3; i++) put16(f + 23 + 2 * i, (uint16_t)scale16(imu[3 + i], 10.0f));
+    f[29] = crc8(f + 1, 28);
+    Serial.write(f, FRAME_LEN);
+    return;
+  }
+
+  // CSV: build the whole line first so the CRC covers exactly what is sent.
+  char line[128];
+  char num[16];
+  snprintf(line, sizeof(line), "%u,%lu,%d,%d,%d,%d,%d",
+           seq, (unsigned long)tUs, adc[0], adc[1], adc[2], adc[3], adc[4]);
+  for (int i = 0; i < 6; i++) {
+    dtostrf(imu[i], 1, 4, num);
+    strncat(line, ",", sizeof(line) - strlen(line) - 1);
+    strncat(line, num, sizeof(line) - strlen(line) - 1);
+  }
+  uint8_t crc = crc8((const uint8_t *)line, strlen(line));
+  Serial.print(line);
+  Serial.print(',');
+  Serial.println(crc);
 }
