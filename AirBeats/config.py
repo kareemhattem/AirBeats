@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------
 # Serial / Arduino
 # -----------------------------------------------------------------------------
-SERIAL_PORT      = "COM3"     # <-- Change only this if the port changes (Mega shows as COM3 on this PC)
+SERIAL_PORT      = "COM7"     # <-- Change only this if the port changes (Mega shows as COM3 on this PC)
 SERIAL_BAUD      = 115200
 SERIAL_TIMEOUT_S = 0.1         # Seconds before a read() call gives up.
                                # At 50 Hz (20 ms/sample), 0.1 s = 5 sample
@@ -45,7 +45,7 @@ NUM_ANALOG_CHANNELS  = len(ANALOG_CHANNEL_NAMES)
 # does not warn about the IMU reading all zeros (the firmware sends 0s when
 # no IMU answers). Hand tilt, pitch bend and the 'g' / 'z' commands do
 # nothing without it; the fingers and pressure pad work normally.
-IMU_CONNECTED = False
+IMU_CONNECTED = True
 
 IMU_CHANNEL_NAMES = ["AccelX", "AccelY", "AccelZ", "GyroX", "GyroY", "GyroZ"]
 NUM_IMU_CHANNELS  = len(IMU_CHANNEL_NAMES)
@@ -66,9 +66,17 @@ ALL_CHANNEL_NAMES = (
 # Data logging
 # -----------------------------------------------------------------------------
 import os
+import sys
+
+# Folder for everything the app writes (recordings, calibration, KNN training,
+# profiles, reports). Normally the project folder; in the packaged AirBeats.exe
+# it is the folder the exe sits in (the exe's own files live in a temporary
+# folder that is deleted when it closes).
+BASE_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__)))
 
 # Recordings are saved inside the project folder so they travel with the project
-RECORDING_DIR = os.path.join(os.path.dirname(__file__), "recordings")
+RECORDING_DIR = os.path.join(BASE_DIR, "recordings")
 
 # CSV filename prefix — a timestamp is appended automatically
 RECORDING_PREFIX = "airbeats_raw"
@@ -80,7 +88,7 @@ import os as _os
 
 # Path to the saved calibration JSON file.
 # If the file does not exist the system uses the built-in defaults.
-CALIBRATION_FILE = _os.path.join(_os.path.dirname(__file__), "calibration.json")
+CALIBRATION_FILE = _os.path.join(BASE_DIR, "calibration.json")
 
 # Number of stationary samples to collect for IMU bias calibration.
 # At 50 Hz: 150 samples = 3 seconds of still hand.
@@ -166,9 +174,11 @@ GESTURE_DEBOUNCE_MS     = 200
 # -----------------------------------------------------------------------------
 # Phase 4 — Musical Mapping
 # -----------------------------------------------------------------------------
-# Default scale: "pentatonic_minor" is the most forgiving for improvisation.
-# Options: pentatonic_minor, pentatonic_major, major, natural_minor, blues
-DEFAULT_SCALE = "pentatonic_minor"
+# Default scale: A minor, the key of Fur Elise.
+# Fur Elise keys (own root note): a_minor, c_major, f_major, d_minor
+# Other scales (built on ROOT_NOTE_MIDI): pentatonic_minor, pentatonic_major,
+#   major, natural_minor, blues
+DEFAULT_SCALE = "a_minor"
 
 # Root note (MIDI note number). 60 = middle C.
 ROOT_NOTE_MIDI = 60
@@ -179,15 +189,15 @@ ROOT_NOTE_MIDI = 60
 #   octave 0 → C4,  octave 1 → C5,  octave -1 → C3
 BASE_OCTAVE = 0
 
-# Finger-to-scale-degree mapping.
+# Finger-to-scale-degree mapping (tilt-to-scale mode).
 # Maps flex sensor index (0-3) to a scale degree (position in the scale).
-# Degree 0 = root, degree 1 = second note, etc.
-# With pentatonic_minor [0,3,5,7,10]:
-#   finger 0 → degree 0 → root (C)
-#   finger 1 → degree 1 → minor third (Eb)
-#   finger 2 → degree 2 → perfect fourth (F)
-#   finger 3 → degree 3 → perfect fifth (G)
-FINGER_SCALE_DEGREES = [0, 1, 2, 3]
+# Degree 0 = root, degree 1 = second note, etc. Ordered like the Fur Elise
+# notes (Flex1 highest, Flex4 on the root): 5th, 4th, 2nd, root.
+#   A minor  → E5  D5  B4  A4   (the theme: E D# E D# E B D C A)
+#   C major  → G5  F5  D5  C5
+#   F major  → C5  Bb4 G4  F4
+#   D minor  → A4  G4  E4  D4
+FINGER_SCALE_DEGREES = [4, 3, 1, 0]
 
 # Note trigger window (bend fraction 0.0-1.0 of the calibrated range).
 # A note starts when the bend reaches NOTE_ON_THRESHOLD and stops when the
@@ -211,10 +221,11 @@ STARTUP_NOTE_GUARD_S = 1.0
 FINGER_NOTES_MIDI = [76, 75, 71, 69]
 
 # Tilt-to-scale mode (toggle with 'g' while running). When ON, the fingers
-# play scale degrees and the hand's roll picks the scale, left to right.
-# Each zone is TILT_SCALE_ZONE_DEG wide; the middle zone is level.
-TILT_SCALES = ["natural_minor", "pentatonic_minor", "major",
-               "pentatonic_major", "blues"]
+# play scale degrees and the hand's roll picks the key, from the keys Fur
+# Elise moves through. Each zone is TILT_SCALE_ZONE_DEG wide; the zone at
+# index len // 2 (A minor) is the level hand:
+#   roll < -45 → D minor | -45..-15 → F major | -15..+15 → A minor | > +15 → C major
+TILT_SCALES = ["d_minor", "f_major", "a_minor", "c_major"]
 TILT_SCALE_ZONE_DEG       = 30.0
 TILT_SCALE_HYSTERESIS_DEG = 5.0   # extra tilt needed to leave a zone
 
@@ -277,3 +288,95 @@ DASHBOARD_ACCEL_YMIN = -4.0    # g
 DASHBOARD_ACCEL_YMAX =  4.0
 DASHBOARD_GYRO_YMIN  = -300.0  # deg/s
 DASHBOARD_GYRO_YMAX  =  300.0
+
+# -----------------------------------------------------------------------------
+# DAQ link (protocol, rate, packet integrity)
+# -----------------------------------------------------------------------------
+# "csv" = text lines (easy to read in the Serial Monitor)
+# "binary" = 30-byte frames, about 3x smaller (needed above ~100 Hz at 115200)
+SERIAL_PROTOCOL = "csv"
+SAMPLE_RATE_CHOICES = [25, 50, 100, 200]
+
+# Window (seconds) used for the live packet-loss %, jitter and rate readouts.
+LINK_STATS_WINDOW_S = 2.0
+
+# -----------------------------------------------------------------------------
+# Physical units (voltage dividers, see docs/WIRING.md)
+# -----------------------------------------------------------------------------
+# Sensor between VCC and the pin, fixed resistor from the pin to GND:
+#   V = ADC * VCC / 1023          R_sensor = R_fixed * (VCC - V) / V
+ADC_VREF_V          = 5.0
+FLEX_R_FIXED_OHM    = 34_000.0
+PRESSURE_R_FIXED_OHM = 10_000.0
+
+# -----------------------------------------------------------------------------
+# KNN note gate
+# -----------------------------------------------------------------------------
+# A k-nearest-neighbours classifier, trained on your own hand poses, decides
+# whether a bent finger is a real "play" or just a neighbour finger dragged
+# along / a relaxed hand. A note starts only when the threshold says ON AND
+# the KNN agrees with at least KNN_PLAY_PROBABILITY.
+KNN_ENABLED          = True
+KNN_K                = 7
+KNN_PLAY_PROBABILITY = 0.6
+KNN_TRAINING_FILE    = os.path.join(BASE_DIR, "knn_training.npz")
+
+# -----------------------------------------------------------------------------
+# Phone view (desktop app only)
+# -----------------------------------------------------------------------------
+# The desktop app serves a mobile web page on the local network. Open
+# http://<this PC's IP>:WEB_PORT on a phone connected to the same Wi-Fi (the
+# GUI's "Phone" tab shows the address and a QR code). If the port is taken,
+# the next few ports are tried.
+WEB_ENABLED       = True
+WEB_PORT          = 8765
+WEB_ALLOW_CONTROL = True       # False = the phone can only watch
+WEB_UPDATE_HZ     = 15         # live updates sent to each phone per second
+
+# -----------------------------------------------------------------------------
+# Settings profiles (written by the GUI Settings window)
+# -----------------------------------------------------------------------------
+PROFILE_DIR = os.path.join(BASE_DIR, "profiles")
+SETTINGS_KEYS = [
+    "SERIAL_PORT", "SAMPLE_RATE_HZ", "SERIAL_PROTOCOL",
+    "EMA_ALPHA", "MA_WINDOW", "BUTTERWORTH_CUTOFF_HZ", "MEDIAN_WINDOW",
+    "NOTE_ON_THRESHOLD", "NOTE_OFF_THRESHOLD", "NOTE_DEBOUNCE_PACKETS",
+    "GESTURE_OPEN_THRESHOLD", "GESTURE_CLOSE_THRESHOLD", "GESTURE_DEBOUNCE_MS",
+    "FLEX_DEADBAND_ADC", "MIN_VELOCITY", "DEFAULT_VOLUME", "PITCH_BEND_RANGE_DEG",
+    "KNN_ENABLED", "KNN_K", "KNN_PLAY_PROBABILITY",
+    "FLEX_R_FIXED_OHM", "PRESSURE_R_FIXED_OHM",
+    "FLOATING_GUARD", "FLOATING_NOISE_ADC",
+]
+
+
+def _load_active_profile():
+    """Override the values above with the active GUI profile, if any."""
+    import json
+    marker = os.path.join(PROFILE_DIR, "_active.txt")
+    try:
+        with open(marker, encoding="utf-8") as f:
+            name = f.read().strip()
+        with open(os.path.join(PROFILE_DIR, name + ".json"), encoding="utf-8") as f:
+            values = json.load(f)
+    except (OSError, ValueError):
+        return None
+    g = globals()
+    for k, v in values.items():
+        if k in SETTINGS_KEYS:
+            g[k] = v
+    g["SAMPLE_INTERVAL_MS"] = 1000 / g["SAMPLE_RATE_HZ"]
+    return name
+
+
+ACTIVE_PROFILE = _load_active_profile()
+
+# -----------------------------------------------------------------------------
+# Disconnected-sensor guard (processing/sensor_health.py)
+# -----------------------------------------------------------------------------
+# A channel with nothing connected "floats" and looks like movement. When the
+# guard is on, such a channel reads 0 % so it cannot play notes.
+FLOATING_GUARD     = True
+# Robust sample-to-sample noise (ADC counts, median based) above which a
+# channel counts as disconnected. Wired sensors measured 0.6-13 (worst: a
+# loose contact). Only a fallback: the firmware's pull-up probe is the main check.
+FLOATING_NOISE_ADC = 20.0

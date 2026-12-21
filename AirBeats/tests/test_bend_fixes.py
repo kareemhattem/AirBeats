@@ -82,8 +82,8 @@ assert [m_oct._midi_note_for_finger(i, roll=35.0) for i in range(4)] == [88, 87,
 # Scales are used only in tilt-to-scale mode (and roll still does not shift octave)
 m.set_scale("pentatonic_minor")
 assert m.toggle_tilt_scales() is True
-assert [m._midi_note_for_finger(i, roll=0.0) for i in range(4)] == [60, 63, 65, 67]
-assert [m._midi_note_for_finger(i, roll=80.0) for i in range(4)] == [60, 63, 65, 67]
+assert [m._midi_note_for_finger(i, roll=0.0) for i in range(4)] == [70, 67, 63, 60]  # 5th, 4th, 2nd, root
+assert [m._midi_note_for_finger(i, roll=80.0) for i in range(4)] == [70, 67, 63, 60]
 print("  PASS: 1. Fur Elise fixed notes, disabled roll octave shift, base octave, and tilt-only scales")
 
 
@@ -140,16 +140,16 @@ assert m.tilt_scales is False
 assert m.toggle_tilt_scales() is True
 assert m.tilt_scales is True
 
-# Zone centres: -60 -> natural_minor, -30 -> pentatonic_minor, 0 -> major,
-# +30 -> pentatonic_major, +60+ -> blues
+# Zone centres (Fur Elise keys): -60 -> d_minor, -30 -> f_major, 0 -> a_minor,
+# +30 and beyond -> c_major
 for roll, expected_scale in [
-    (0.0, "major"),
-    (30.0, "pentatonic_major"),
-    (60.0, "blues"),
-    (90.0, "blues"),
-    (-30.0, "pentatonic_minor"),
-    (-60.0, "natural_minor"),
-    (-90.0, "natural_minor"),
+    (0.0, "a_minor"),
+    (30.0, "c_major"),
+    (60.0, "c_major"),
+    (90.0, "c_major"),
+    (-30.0, "f_major"),
+    (-60.0, "d_minor"),
+    (-90.0, "d_minor"),
 ]:
     m2 = MusicalMapping()
     m2.toggle_tilt_scales()
@@ -164,19 +164,19 @@ for roll, expected_scale in [
 # Hysteresis at zone edges (zone width 30 -> edge at +/-15, hysteresis 5 -> switch at +/-20)
 m = MusicalMapping()
 m.toggle_tilt_scales()
-assert m.update(_packet([0.0]*4, roll=0.0))["scale"] == "major"
-assert m.update(_packet([0.0]*4, roll=18.0))["scale"] == "major"        # < 15 + 5
-assert m.update(_packet([0.0]*4, roll=20.5))["scale"] == "pentatonic_major"
-assert m.update(_packet([0.0]*4, roll=12.0))["scale"] == "pentatonic_major"  # within 5 deg of edge 15
-assert m.update(_packet([0.0]*4, roll=9.5))["scale"] == "major"
+assert m.update(_packet([0.0]*4, roll=0.0))["scale"] == "a_minor"
+assert m.update(_packet([0.0]*4, roll=18.0))["scale"] == "a_minor"      # < 15 + 5
+assert m.update(_packet([0.0]*4, roll=20.5))["scale"] == "c_major"
+assert m.update(_packet([0.0]*4, roll=12.0))["scale"] == "c_major"      # within 5 deg of edge 15
+assert m.update(_packet([0.0]*4, roll=9.5))["scale"] == "a_minor"
 
 # Roll octave shift disabled when tilting with a bent finger in tilt mode
 m = MusicalMapping()
 m.toggle_tilt_scales()
 res = m.update(_packet([0.5, 0.0, 0.0, 0.0], roll=65.0))
-assert res["scale"] == "blues"
+assert res["scale"] == "c_major"
 assert res["octave_shift"] == 0
-assert res["active_notes"][0]["midi_note"] == 60  # root C4, not +2 octaves
+assert res["active_notes"][0]["midi_note"] == 79  # G5 (5th of C major), not +2 octaves
 
 assert m.toggle_tilt_scales() is False
 assert m.tilt_scales is False
@@ -190,19 +190,19 @@ print()
 # Case A: scale changes in tilt mode while finger is bent
 m = MusicalMapping()
 m.toggle_tilt_scales()
-res_on = m.update(_packet([0.0, 0.5, 0.0, 0.0], roll=0.0))  # major, degree 1 -> D4 (62)
-assert res_on["active_notes"] == [{"finger": 1, "midi_note": 62, "velocity": res_on["active_notes"][0]["velocity"]}]
-assert m._finger_note[1] == 62
+res_on = m.update(_packet([0.0, 0.5, 0.0, 0.0], roll=0.0))  # a_minor, finger 1 -> D5 (74)
+assert res_on["active_notes"] == [{"finger": 1, "midi_note": 74, "velocity": res_on["active_notes"][0]["velocity"]}]
+assert m._finger_note[1] == 74
 
-# Tilt into pentatonic_minor (degree 1 would be Eb4 = 63) while finger 1 stays bent
+# Tilt into f_major (finger 1 would be Bb4 = 70) while finger 1 stays bent
 res_tilt = m.update(_packet([0.0, 0.5, 0.0, 0.0], roll=-30.0))
-assert res_tilt["scale"] == "pentatonic_minor"
+assert res_tilt["scale"] == "f_major"
 assert res_tilt["released_notes"] == []
-assert m._finger_note[1] == 62
+assert m._finger_note[1] == 74
 
-# Release finger 1 -> must release 62, not 63
+# Release finger 1 -> must release 74, not 70
 res_off = m.update(_packet([0.0, 0.05, 0.0, 0.0], roll=-30.0))
-assert res_off["released_notes"] == [{"finger": 1, "midi_note": 62}]
+assert res_off["released_notes"] == [{"finger": 1, "midi_note": 74}]
 assert m._finger_note[1] is None
 
 # Case B: base_octave changes while finger is bent

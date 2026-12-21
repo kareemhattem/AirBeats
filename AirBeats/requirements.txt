@@ -1,0 +1,8 @@
+PyQt6
+pyqtgraph
+numpy
+scipy
+matplotlib
+pyserial
+sounddevice
+qrcode

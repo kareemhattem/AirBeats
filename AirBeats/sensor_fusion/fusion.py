@@ -142,6 +142,16 @@ class SensorFusion:
         ax, ay, az = accel[0], accel[1], accel[2]
         gx, gy, gz = gyro[0],  gyro[1],  gyro[2]
 
+        # Real time step from the board's timestamps (the rate can be changed
+        # at runtime with the RATE command). Falls back to 1/fs.
+        t_us = packet.get("timestamp_us")
+        prev = getattr(self, "_prev_t_us", None)
+        self._prev_t_us = t_us
+        if t_us is not None and prev is not None:
+            dt = ((t_us - prev) % (1 << 32)) / 1e6
+            if 0.0 < dt < 0.5:
+                self._dt = dt
+
         # --- Step 1: Accelerometer-derived angles ---
         #
         # roll_accel  = atan2(ay, az)
