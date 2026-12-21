@@ -12,11 +12,13 @@ import json
 import math
 import os
 import queue
+import time
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import Qt, QTimer, QUrl
-from PyQt6.QtGui import QAction, QKeySequence, QPalette, QColor, QDesktopServices, QFont
+from PyQt6.QtCore import Qt, QTimer, QUrl, QBuffer, QByteArray, QIODevice, QPointF
+from PyQt6.QtGui import (QAction, QKeySequence, QPalette, QColor, QDesktopServices, QFont,
+                         QImage, QPainter, QPainterPath, QPen, QLinearGradient)
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QTabWidget, QToolBar, QComboBox,
                              QPushButton, QLabel, QSlider, QCheckBox, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QGroupBox, QTableWidget,
@@ -31,8 +33,9 @@ from music.synthesizer import INSTRUMENT_NAMES
 from processing.units import format_ohms
 from storage import replay as rec
 from gui.engine import Engine, FILTERS
+from gui.phone_server import PhoneServer
 from gui.widgets import (HandWidget, PianoWidget, GaugeWidget, CubeWidget,
-                         GestureIndicator, StatusLight, note_name,
+                         GestureIndicator, StatusLight, QrWidget, note_name,
                          GREEN, YELLOW, RED, GREY)
 from gui.dialogs import CalibrationWizard, KnnWizard, SettingsDialog, PerformanceWindow
 
@@ -60,6 +63,15 @@ class MainWindow(QMainWindow):
                     [f"filt{i}" for i in range(5)] + [f"acc{i}" for i in range(3)] +
                     [f"gyr{i}" for i in range(3)]}
 
+        # Phone view: a mobile web page served on this network (Phone tab).
+        self.phone = PhoneServer(config.WEB_PORT, config.WEB_UPDATE_HZ,
+                                 config.WEB_ALLOW_CONTROL)
+        self.phone.meta = {"instruments": INSTRUMENT_NAMES, "scales": SCALE_NAMES}
+        self.phone.icon_png = _app_icon_png()
+        self._phone_sent = 0.0
+        self._phone_urls = []
+        self._phone_urls_at = 0.0
+
         self._build_toolbars()
         self._build_menus()
         self.tabs = QTabWidget()
@@ -69,9 +81,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._tab_music(), "Music")
         self.tabs.addTab(self._tab_recordings(), "Recordings")
         self.tabs.addTab(self._tab_analysis(), "Analysis")
+        self.tabs.addTab(self._tab_phone(), "Phone")
         self.setCentralWidget(self.tabs)
         self._build_health()
         self.apply_theme(True)
+        if config.WEB_ENABLED:
+            self._phone_toggle(True)
 
         self.fast = QTimer(self, timeout=self._tick)
         self.fast.start(33)
@@ -436,6 +451,76 @@ class MainWindow(QMainWindow):
         self.report_paths = []
         return w
 
+    def _tab_phone(self):
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        left = QVBoxLayout()
+
+        box = QGroupBox("Phone view")
+        bl = QVBoxLayout(box)
+        self.phone_on = QCheckBox("Serve the phone view on this network")
+        self.phone_on.setChecked(config.WEB_ENABLED)
+        self.phone_on.toggled.connect(self._phone_toggle)
+        self.phone_ctl = QCheckBox("Allow the phone to control the app "
+                                   "(connect, record, instrument, volume)")
+        self.phone_ctl.setChecked(config.WEB_ALLOW_CONTROL)
+        self.phone_ctl.toggled.connect(lambda on: setattr(self.phone, "allow_control", on))
+        bl.addWidget(self.phone_on)
+        bl.addWidget(self.phone_ctl)
+
+        bl.addSpacing(8)
+        bl.addWidget(QLabel("Open this address on the phone:"))
+        self.phone_url = QLabel("—")
+        self.phone_url.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
+        self.phone_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.phone_url.setOpenExternalLinks(True)
+        bl.addWidget(self.phone_url)
+        row = QHBoxLayout()
+        copy = QPushButton("Copy link")
+        copy.clicked.connect(self._phone_copy)
+        row.addWidget(copy)
+        row.addStretch(1)
+        bl.addLayout(row)
+        self.phone_other = QLabel("")
+        self.phone_other.setWordWrap(True)
+        self.phone_other.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bl.addWidget(self.phone_other)
+        self.phone_clients = QLabel("")
+        self.phone_clients.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        bl.addWidget(self.phone_clients)
+        left.addWidget(box)
+
+        how = QGroupBox("How to open it")
+        hl = QVBoxLayout(how)
+        steps = QLabel(
+            "1. Connect the phone to the <b>same Wi-Fi</b> as this PC.<br>"
+            "2. Scan the QR code with the phone camera, or type the address in the browser.<br>"
+            "3. Optional: browser menu → <b>Add to Home Screen</b> opens it full screen, like an app."
+            "<br><br><b>Page does not load?</b><br>"
+            "• When Windows asks, allow AirBeats on <b>Private networks</b>. If you missed it: "
+            "Windows Security → Firewall → Allow an app through firewall.<br>"
+            "• This PC's Wi-Fi must be a <b>Private</b> network (Settings → Network &amp; "
+            "internet → Wi-Fi → your network).<br>"
+            "• Guest / hotel / university Wi-Fi often blocks devices from reaching each "
+            "other: use a phone hotspot or home Wi-Fi instead.")
+        steps.setWordWrap(True)
+        steps.setTextFormat(Qt.TextFormat.RichText)
+        hl.addWidget(steps)
+        left.addWidget(how)
+        left.addStretch(1)
+        lay.addLayout(left, 3)
+
+        right = QVBoxLayout()
+        self.qr = QrWidget()
+        self.qr.setFixedSize(300, 300)
+        right.addWidget(self.qr, 0, Qt.AlignmentFlag.AlignHCenter)
+        cap = QLabel("Scan with the phone camera")
+        cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        right.addWidget(cap)
+        right.addStretch(1)
+        lay.addLayout(right, 2)
+        return w
+
     def _build_health(self):
         dock = QDockWidget("Health", self)
         dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
@@ -443,7 +528,7 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(w)
         self.lights = {k: StatusLight(k) for k in
                        ("Serial link", "Sample rate", "Packet loss", "Sensors", "Audio",
-                        "Calibration", "IMU", "KNN note gate", "Recording")}
+                        "Calibration", "IMU", "KNN note gate", "Recording", "Phone view")}
         for l in self.lights.values():
             lay.addWidget(l)
         lay.addStretch(1)
@@ -455,6 +540,7 @@ class MainWindow(QMainWindow):
     # Data flow
     # =========================================================================
     def _tick(self):
+        self._run_phone_commands()
         got = None
         for _ in range(2000):
             try:
@@ -479,6 +565,9 @@ class MainWindow(QMainWindow):
             self._draw_music(got)
         if self.perf is not None and self.perf.isVisible():
             self.perf.update_state(got, list(self.engine.mapping._finger_active))
+        if (self.phone.running and time.monotonic() - self._phone_sent
+                >= 1.0 / config.WEB_UPDATE_HZ and self.phone.clients):
+            self._publish_phone()
 
     def _append(self, p):
         b = self.buf
@@ -587,6 +676,9 @@ class MainWindow(QMainWindow):
             self._prev_bytes = nbytes
         self._update_quality()
         self._update_health(stats)
+        self._update_phone_panel()
+        if self.phone.running:
+            self._publish_phone(stats)
         if e.is_replay:
             s = e.source
             if not self.seek.isSliderDown():
@@ -683,6 +775,157 @@ class MainWindow(QMainWindow):
             L["KNN note gate"].set(GREY, "not trained")
         L["Recording"].set(RED if e.logger.is_recording else GREY,
                            f"{e.logger.rows_written} rows" if e.logger.is_recording else "idle")
+        ph = self.phone
+        if ph.running:
+            n = len(ph.clients)
+            L["Phone view"].set(GREEN if n else YELLOW,
+                                f"{n} phone{'s' * (n != 1)} watching" if n
+                                else (self._phone_urls or ["starting"])[0])
+        else:
+            L["Phone view"].set(RED if ph.error else GREY,
+                                f"could not start: {ph.error}" if ph.error else "off")
+
+    # =========================================================================
+    # Phone view (gui/phone_server.py serves it; this side feeds and obeys it)
+    # =========================================================================
+    def _phone_toggle(self, on):
+        if on:
+            if not self.phone.start():
+                QMessageBox.warning(self, "Phone view",
+                                    f"Could not open a network port for the phone view.\n"
+                                    f"{self.phone.error}")
+                self.phone_on.blockSignals(True)
+                self.phone_on.setChecked(False)
+                self.phone_on.blockSignals(False)
+        else:
+            self.phone.stop()
+        self._phone_urls_at = 0.0
+        self._update_phone_panel()
+
+    def _update_phone_panel(self):
+        ph = self.phone
+        if not ph.running:
+            self._phone_urls = []
+            self.phone_url.setText("Phone view is off" if not ph.error
+                                   else f"Could not start ({ph.error})")
+            self.phone_other.setText("")
+            self.phone_clients.setText("")
+            self.qr.set_text(None)
+            return
+        now = time.monotonic()
+        if now - self._phone_urls_at > 3.0:          # Wi-Fi may change: re-check
+            self._phone_urls_at = now
+            urls = ph.urls()
+            if urls != self._phone_urls:
+                self._phone_urls = urls
+                self.phone_url.setText(f'<a href="{urls[0]}">{urls[0]}</a>')
+                self.phone_other.setText(
+                    "Other addresses of this PC (if the first one does not load): "
+                    + "   ".join(urls[1:]) if len(urls) > 1 else "")
+                self.qr.set_text(urls[0])
+        clients = ph.clients
+        self.phone_clients.setText(
+            f"● {len(clients)} phone{'s' * (len(clients) != 1)} connected: {', '.join(clients)}"
+            if clients else "○ No phone connected yet")
+        self.phone_clients.setStyleSheet(f"color:{GREEN if clients else GREY}")
+
+    def _phone_copy(self):
+        if self._phone_urls:
+            QApplication.clipboard().setText(self._phone_urls[0])
+            self.statusBar().showMessage("Phone link copied", 2000)
+
+    def _phone_state(self, stats=None) -> dict:
+        e, m = self.engine, self.engine.mapping
+        p = self.last if e.status in ("live", "replay") else None
+        p = p or {}
+        ms = p.get("musical_state") or {}
+        fl = p.get("sensor_floating") or [False] * 5
+        pct = p.get("flex_pct") or [0.0] * 4
+        probs = ms.get("knn_probs")
+        if stats is None and e.source is not None:
+            stats = e.source.stats.snapshot()
+        live = e.status in ("live", "replay") and stats
+        return {
+            "status": e.status,
+            "status_text": self.lights["Serial link"].text.text(),
+            "has_data": bool(p),
+            "control": self.phone.allow_control,
+            "fingers": [{"pct": float(pct[i]), "active": bool(m._finger_active[i]),
+                         "note": int(m._midi_note_for_finger(i, 0)),
+                         "knn": float(probs[i]) if probs else None,
+                         "floating": bool(fl[i + 1])} for i in range(4)],
+            "pressure": float(p.get("pressure_pct", 0) or 0),
+            "held": [int(n) for n in ms.get("held_notes", [])],
+            "gesture": p.get("gesture_name", ""),
+            "mode": ms.get("mode", ""),
+            "scale": ("Für Elise notes" if config.FINGER_NOTES_MIDI and not m.tilt_scales
+                      else ms.get("scale", m.scale_name)),
+            "scale_choice": self.scale_box.currentText(),
+            "octave": int(ms.get("octave_shift", 0)),
+            "bend": int(ms.get("pitch_bend", 0)),
+            "mod": int(ms.get("modulation", 0)),
+            "roll": float(p.get("roll", 0.0)),
+            "pitch": float(p.get("pitch", 0.0)),
+            "yaw": float(p.get("yaw_gyro", 0.0)),
+            "gyro": float(p.get("gyro_magnitude", 0.0)),
+            "accel": float(p.get("accel_magnitude", 0.0)),
+            "moving": bool(p.get("is_moving")),
+            "instrument": e.synth.instrument_name,
+            "volume": self.volume.value(),
+            "tilt": self.tilt.isChecked(),
+            "recording": e.logger.is_recording,
+            "rows": e.logger.rows_written if e.logger.is_recording else 0,
+            "link": {"rate": stats["rate_hz"], "loss": stats["loss_pct"],
+                     "corrupt": stats["corrupt_pct"]} if live else None,
+            "health": [{"name": k, "color": l.color, "text": l.text.text()}
+                       for k, l in self.lights.items()],
+        }
+
+    def _publish_phone(self, stats=None):
+        self._phone_sent = time.monotonic()
+        try:
+            self.phone.publish(self._phone_state(stats))
+        except Exception as ex:                  # never let the phone break the GUI
+            print(f"[Phone] Could not build the phone state: {ex!r}")
+
+    def _run_phone_commands(self):
+        """Run commands the phone sent, here on the Qt thread. They go through
+        the same widgets as a click, so the window stays in step."""
+        for _ in range(50):
+            try:
+                cmd, val = self.phone.commands.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._phone_command(cmd, val)
+            except Exception as ex:
+                print(f"[Phone] Command {cmd!r} failed: {ex!r}")
+
+    def _phone_command(self, cmd, val):
+        e = self.engine
+        active = e.status in ("live", "replay", "connecting")
+        if cmd == "connect" and not active:
+            self._toggle_connect()
+        elif cmd == "disconnect" and active:
+            self._disconnect()
+        elif cmd == "record" and bool(val) != e.logger.is_recording:
+            self._toggle_record()
+        elif cmd == "instrument" and val in INSTRUMENT_NAMES:
+            self.inst_box.setCurrentText(val)
+        elif cmd == "scale" and val in SCALE_NAMES:
+            self.scale_box.setCurrentText(val)
+        elif cmd == "volume":
+            self.volume.setValue(int(max(0, min(100, float(val)))))
+        elif cmd == "tone":
+            self._test_tone()
+        elif cmd == "rezero":
+            self._rezero()
+        elif cmd == "panic":
+            if e.midi is not None:
+                e.midi.all_notes_off()
+            e.mapping.reset()
+        elif cmd == "tilt":
+            self.tilt.setChecked(bool(val))
 
     # =========================================================================
     # Actions
@@ -986,7 +1229,37 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         self.fast.stop()
         self.slow.stop()
+        self.phone.stop()
         self.engine.shutdown()
         if self.perf is not None:
             self.perf.close()
         super().closeEvent(e)
+
+
+def _app_icon_png(size: int = 192) -> bytes:
+    """Home-screen icon for the phone view (iOS needs a PNG), drawn with Qt."""
+    img = QImage(size, size, QImage.Format.Format_ARGB32)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    g = QLinearGradient(0, 0, size, size)
+    g.setColorAt(0, QColor("#4f8cff"))
+    g.setColorAt(1, QColor("#8b5cf6"))
+    p.fillRect(img.rect(), g)
+    k = size / 96
+    pts = [(18, 56), (30, 40), (42, 64), (54, 28), (66, 56), (78, 48)]
+    path = QPainterPath(QPointF(pts[0][0] * k, pts[0][1] * k))
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        path.cubicTo(QPointF((x0 + 6) * k, y0 * k), QPointF((x1 - 6) * k, y1 * k),
+                     QPointF(x1 * k, y1 * k))
+    pen = QPen(QColor("#ffffff"), 6 * k)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawPath(path)
+    p.end()
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    buf.close()
+    return bytes(data)

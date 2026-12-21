@@ -14,12 +14,13 @@
 #
 # Sensor          →  Musical parameter        →  Range / unit
 # ────────────────┼──────────────────────────┼─────────────────────────────
-# Flex 1 (finger) →  Note trigger            →  E5  (scale degree 0 in tilt mode)
-# Flex 2          →  Note trigger            →  D#5 (scale degree 1 in tilt mode)
-# Flex 3          →  Note trigger            →  B4  (scale degree 2 in tilt mode)
-# Flex 4          →  Note trigger            →  A4  (scale degree 3 in tilt mode)
+# Flex 1 (finger) →  Note trigger            →  E5  (5th of the key in tilt mode)
+# Flex 2          →  Note trigger            →  D#5 (4th of the key in tilt mode)
+# Flex 3          →  Note trigger            →  B4  (2nd of the key in tilt mode)
+# Flex 4          →  Note trigger            →  A4  (root of the key in tilt mode)
 #   Notes come from config.FINGER_NOTES_MIDI (Fur Elise). In tilt-to-scale
-#   mode ('g'), the fingers play scale degrees and roll picks the scale.
+#   mode ('g'), roll picks one of the keys Fur Elise uses (A minor, C major,
+#   F major, D minor) and the fingers play config.FINGER_SCALE_DEGREES in it.
 # Pressure        →  Velocity (loudness)      →  0–127 (MIDI velocity)
 # Roll            →  Octave shift (OFF for    →  -2 to +2 octaves from base
 #                    now) / scale in 'g' mode
@@ -59,12 +60,22 @@ SCALES = {
     "major":            [0, 2, 4, 5, 7, 9, 11],
     "natural_minor":    [0, 2, 3, 5, 7, 8, 10],
     "blues":            [0, 3, 5, 6, 7, 10],
+    # The keys of Fur Elise. Unlike the scales above (built on ROOT_NOTE_MIDI),
+    # each has its own root note (SCALE_ROOTS), so it sounds in that key.
+    "a_minor":          [0, 2, 3, 5, 7, 8, 11],   # A harmonic minor (G#): main theme
+    "c_major":          [0, 2, 4, 5, 7, 9, 11],   # second section
+    "f_major":          [0, 2, 4, 5, 7, 9, 11],   # second section
+    "d_minor":          [0, 2, 3, 5, 7, 8, 11],   # D harmonic minor (C#): third section
 }
+
+# Root MIDI note of the keyed scales: A4, C5, F4, D4 keep every key in the
+# range the piece is played in.
+SCALE_ROOTS = {"a_minor": 69, "c_major": 72, "f_major": 65, "d_minor": 62}
 
 SCALE_NAMES = list(SCALES.keys())
 
 # Default scale order for the cycle keyboard command
-_SCALE_CYCLE = ["pentatonic_minor", "pentatonic_major", "major", "natural_minor", "blues"]
+_SCALE_CYCLE = ["a_minor", "c_major", "f_major", "d_minor"]
 
 
 # =============================================================================
@@ -420,8 +431,9 @@ class MusicalMapping:
         semitones = pattern[index_in_pattern] + 12 * scale_octave
 
         total_octave = self._base_octave + octave_shift
+        root = SCALE_ROOTS.get(self._scale_name, self._root_note)
 
-        midi = self._root_note + total_octave * 12 + semitones
+        midi = root + total_octave * 12 + semitones
         return max(0, min(127, midi))
 
     def _roll_to_octave(self, roll: float) -> int:

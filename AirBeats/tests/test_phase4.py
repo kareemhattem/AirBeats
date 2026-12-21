@@ -50,14 +50,20 @@ assert note3 == 69, f"Finger 3 should be A4 (69), got {note3}"
 print(f"  Finger 3 (default): MIDI {note3} = {m._note_name(note3)}")
 print("  PASS: Fixed Fur Elise note mapping")
 
-# In tilt-to-scale mode, fingers play scale degrees (pentatonic_minor: 60, 63, 65, 67)
+# In tilt-to-scale mode, fingers play degrees 5th, 4th, 2nd, root of the
+# Fur Elise key: A minor -> E5 D5 B4 A4, C major -> G5 F5 D5 C5,
+# F major -> C5 Bb4 G4 F4, D minor -> A4 G4 E4 D4
 assert m.toggle_tilt_scales() is True
-assert m._midi_note_for_finger(0, roll=0.0) == 60
-assert m._midi_note_for_finger(1, roll=0.0) == 63
-assert m._midi_note_for_finger(2, roll=0.0) == 65
-assert m._midi_note_for_finger(3, roll=0.0) == 67
+for scale, notes in [("a_minor", [76, 74, 71, 69]), ("c_major", [79, 77, 74, 72]),
+                     ("f_major", [72, 70, 67, 65]), ("d_minor", [69, 67, 64, 62])]:
+    m.set_scale(scale)
+    got = [m._midi_note_for_finger(i, roll=0.0) for i in range(4)]
+    assert got == notes, f"{scale}: expected {notes}, got {got}"
+# The other scales still sit on ROOT_NOTE_MIDI (C4): pentatonic minor 5th..root
+m.set_scale("pentatonic_minor")
+assert [m._midi_note_for_finger(i, roll=0.0) for i in range(4)] == [70, 67, 63, 60]
 assert m.toggle_tilt_scales() is False
-print("  PASS: Pentatonic minor scale mapping in tilt-to-scale mode")
+print("  PASS: Fur Elise keys in tilt-to-scale mode")
 
 # =============================================================================
 # Test 3: Octave shift from roll (disabled)
@@ -233,12 +239,12 @@ print("  PASS: MUTE mode blocks note triggers")
 # =============================================================================
 print()
 m = MusicalMapping()
-assert m.scale_name == "pentatonic_minor"
+assert m.scale_name == "a_minor"
 s1 = m.cycle_scale()
-assert s1 == "pentatonic_major"
+assert s1 == "c_major"
 s2 = m.cycle_scale()
-assert s2 == "major"
-print(f"  cycled: pentatonic_minor → {s1} → {s2}")
+assert s2 == "f_major"
+print(f"  cycled: a_minor -> {s1} -> {s2}")
 print("  PASS: Scale cycling works")
 
 # =============================================================================

@@ -6,6 +6,7 @@
 #   CubeWidget        3D cube that follows the IMU
 #   GestureIndicator  big gesture name, confidence bar, debounce ring
 #   StatusLight       green / yellow / red dot with a label
+#   QrWidget          QR code for the phone view link (needs the qrcode package)
 # =============================================================================
 
 import math
@@ -308,3 +309,50 @@ class StatusLight(QWidget):
         self.color = color
         self.dot.setStyleSheet(f"background:{color};border-radius:8px;")
         self.text.setText(text)
+
+
+# =============================================================================
+class QrWidget(QWidget):
+    """QR code of a link. Always black on white so phone cameras read it in
+    the dark theme too. Without the qrcode package it shows a hint instead."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._text = None
+        self._matrix = None
+        self._msg = ""
+        self.setMinimumSize(230, 230)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_text(self, text):
+        if text == self._text:
+            return
+        self._text, self._matrix, self._msg = text, None, ""
+        if text:
+            try:
+                import qrcode
+                qr = qrcode.QRCode(border=2,
+                                   error_correction=qrcode.constants.ERROR_CORRECT_M)
+                qr.add_data(text)
+                qr.make(fit=True)
+                self._matrix = qr.get_matrix()
+            except ImportError:
+                self._msg = "Install the 'qrcode' package\nto show a QR code here."
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not self._matrix:
+            p.setPen(_fg(self))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._msg)
+            return
+        n = len(self._matrix)
+        cell = max(1, min(self.width(), self.height()) // n)
+        size = cell * n
+        x0, y0 = (self.width() - size) // 2, (self.height() - size) // 2
+        p.fillRect(x0, y0, size, size, QColor("#ffffff"))
+        black = QColor("#000000")
+        for r, row in enumerate(self._matrix):
+            for c, dark in enumerate(row):
+                if dark:
+                    p.fillRect(x0 + c * cell, y0 + r * cell, cell, cell, black)
